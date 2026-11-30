@@ -4,6 +4,9 @@
 {%- if hpc.qos %}
 #SBATCH --qos={{ hpc.qos }}
 {%- endif %}
+{%- if time_limit %}
+#SBATCH --time={{ time_limit }}
+{%- endif %}
 #SBATCH --cpus-per-task={{ hpc.cpus_per_task }}
 #SBATCH --mem={{ hpc.mem }}
 #SBATCH --output={{ log_dir }}/{{ run.run_id }}_%j.out

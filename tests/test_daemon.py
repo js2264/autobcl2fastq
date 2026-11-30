@@ -136,6 +136,7 @@ def test_poll_slurm_marks_completed(tmp_settings):
 
     active_run = MagicMock(
         run_id="run_abc",
+        run_name="230516_VH00537_116_AACLHW3M5",
         slurm_jobid="9001",
         url=_RUN_URL,
         samplesheet_path=None,
@@ -161,8 +162,10 @@ def test_poll_slurm_marks_completed(tmp_settings):
         patch("autobcl2fastq.daemon.Notifier", return_value=mock_notifier),
         patch("autobcl2fastq.daemon.RunInfo") as MockRunInfo,
     ):
-        MockRunInfo.from_url.return_value = MagicMock()
+        MockRunInfo.from_name.return_value = MagicMock()
         daemon._poll_slurm()
+
+    MockRunInfo.from_name.assert_called_once_with(active_run.run_name, url=active_run.url)
 
     # State updated to completed then notified
     update_calls = mock_db.update_run.call_args_list

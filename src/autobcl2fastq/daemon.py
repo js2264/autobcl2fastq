@@ -141,7 +141,9 @@ class Daemon:
             )
             log.info("Run %s finished: %s (exit %s)", record.run_id, status.state, status.exit_code)
 
-            run_info = RunInfo.from_url(record.url)
+            # From the stored run name: record.url may be a local archive path
+            # whose file name is not a run name (e.g. PPMS29_1_251126.tar).
+            run_info = RunInfo.from_name(record.run_name, url=record.url)
             multiqc = (
                 Path(self.settings.working_dir)
                 / "multiqc"

@@ -14,6 +14,7 @@ from __future__ import annotations
 import configparser
 import csv
 import logging
+from collections.abc import Sequence
 from io import StringIO
 from pathlib import Path
 
@@ -37,10 +38,17 @@ class SamplesheetManager:
 
     # ---------------------------------------------------------------- public
 
-    def fetch_and_fix(self, run_info) -> Path:  # RunInfo imported lazily to avoid circular
+    def fetch_and_fix(self, run_info, lanes: Sequence[int] = ()) -> Path:
         """Full flow: fetch raw TSV (SharePoint or local) → fixed Illumina CSV.
 
         Returns the path to the final Illumina CSV file.
+        """
+        return self.fix(self.fetch_raw(run_info), run_info, lanes=lanes)
+
+    def fetch_raw(self, run_info) -> Path:  # RunInfo not imported to avoid circular import
+        """Return the raw TSV for this run (SharePoint first, then local).
+
+        Raises :exc:`FileNotFoundError` if neither has it.
         """
         raw_tsv = self._fetch_raw(run_info.run_hash)
         if raw_tsv is None:
@@ -49,7 +57,7 @@ class SamplesheetManager:
                 "Upload the RSG sheet to SharePoint or place it at: "
                 f"{self.settings.samplesheets_raw_dir}/rsgsheet_{run_info.run_hash}.tsv"
             )
-        return self.fix(raw_tsv, run_info)
+        return raw_tsv
 
     def fetch_from_sharepoint(self, run_hash: str) -> Path | None:
         """Download ``rsgsheet_{run_hash}.xlsx`` from SharePoint → local TSV.
@@ -96,9 +104,12 @@ class SamplesheetManager:
         path = self.settings.samplesheets_raw_dir / f"rsgsheet_{run_hash}.tsv"
         return path if path.exists() else None
 
-    def fix(self, raw_tsv: Path, run_info) -> Path:
+    def fix(self, raw_tsv: Path, run_info, lanes: Sequence[int] = ()) -> Path:
         """Convert a raw two-column TSV (sample_id, barcode_well) to an
         Illumina CSV with [Header] + [Data] sections.
+
+        With *lanes*, a ``Lane`` column is added and every sample is listed
+        once per lane (bcl2fastq then only reads those lanes).
 
         Raises :exc:`ValueError` if validation fails (unknown users or indices,
         duplicate barcode combinations).
@@ -118,7 +129,7 @@ class SamplesheetManager:
             / f"SampleSheet_{run_info.run_date}_{run_info.run_nb}_{run_info.run_hash}.csv"
         )
         csv_path.parent.mkdir(parents=True, exist_ok=True)
-        self._write_illumina_csv(rows, indices, run_info, csv_path)
+        self._write_illumina_csv(rows, indices, run_info, csv_path, lanes=lanes)
         log.info("Fixed samplesheet written: %s", csv_path)
         return csv_path
 
@@ -215,6 +226,7 @@ class SamplesheetManager:
         indices: dict[str, tuple[str, str]],
         run_info,
         out_path: Path,
+        lanes: Sequence[int] = (),
     ) -> None:
         buf = StringIO()
         buf.write("[Header]\n")
@@ -224,13 +236,16 @@ class SamplesheetManager:
         buf.write("\n")
         buf.write("[Data]\n")
         buf.write(
-            "Sample_ID,Sample_Name,Sample_Plate,Sample_Well,"
+            ("Lane," if lanes else "") + "Sample_ID,Sample_Name,Sample_Plate,Sample_Well,"
             "I7_Index_ID,index,I5_Index_ID,index2,Sample_Project\n"
         )
-        for sample_id, barcode_well in rows:
-            project = _project_from_sample(sample_id)
-            i7, i5 = indices.get(barcode_well, ("", ""))
-            buf.write(f"{sample_id},{sample_id},,{barcode_well},,{i7},,{i5},{project}\n")
+        for lane_prefix in [f"{lane}," for lane in lanes] or [""]:
+            for sample_id, barcode_well in rows:
+                project = _project_from_sample(sample_id)
+                i7, i5 = indices.get(barcode_well, ("", ""))
+                buf.write(
+                    f"{lane_prefix}{sample_id},{sample_id},,{barcode_well},,{i7},,{i5},{project}\n"
+                )
         out_path.write_text(buf.getvalue())
 
 

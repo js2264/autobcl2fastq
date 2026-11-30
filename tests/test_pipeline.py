@@ -306,3 +306,143 @@ def test_split_undetermined_step(tmp_settings, tmp_path: Path):
         assert _read_names(undet / f"Undetermined_ACGT-ACGT_nxq_R{nb}.fq.gz") == ["r3"]
         # The full Undetermined files are left untouched
         assert _read_names(run_dir / f"Undetermined_nxq_R{nb}.fq.gz") == ["r1", "r2", "r3", "r4"]
+
+
+# ---------------------------------------------------------------------------
+# Local archives, lanes and Slurm time limit (e.g. one NovaSeq X lane)
+# ---------------------------------------------------------------------------
+
+_NVX_RUN = "261119_LH00922_0273_B25C2Y5LT4_3"
+
+
+def _make_run_folder(root: Path, run_name: str, lanes: list[int], lane_count: int) -> Path:
+    run_dir = root / run_name
+    for lane in lanes:
+        cbcl = run_dir / "Data" / "Intensities" / "BaseCalls" / f"L{lane:03d}" / "C1.1"
+        cbcl.mkdir(parents=True)
+        (cbcl / f"L{lane:03d}_1.cbcl").write_bytes(b"\0")
+    (run_dir / "RunInfo.xml").write_text(
+        f'<RunInfo><Run><FlowcellLayout LaneCount="{lane_count}" SurfaceCount="2"/></Run></RunInfo>'
+    )
+    return run_dir
+
+
+def _make_archive(tmp_path: Path, name: str, lanes: list[int], lane_count: int) -> Path:
+    """Tar a fake run folder, with Data/ first as in Biomics archives."""
+    src = tmp_path / "src"
+    _make_run_folder(src, _NVX_RUN, lanes, lane_count)
+    archive = tmp_path / name
+    subprocess.run(["tar", "-cf", str(archive), "-C", str(src), _NVX_RUN], check=True)
+    shutil.rmtree(src)
+    return archive
+
+
+def test_run_info_from_name_keeps_lane_suffix():
+    info = RunInfo.from_name(_NVX_RUN, url="x")
+    assert info.run_hash == "B25C2Y5LT4_3"
+    assert info.run_id == "261119_0273_B25C2Y5LT4_3"
+
+
+def test_run_info_from_url_strips_archive_suffix():
+    info = RunInfo.from_url("/data/260610_LH00452_0433_B23M5CKLT4.BCL.tar")
+    assert info.run_name == "260610_LH00452_0433_B23M5CKLT4"
+    assert info.run_hash == "B23M5CKLT4"
+
+
+def test_run_info_from_archive_ignores_file_name(tmp_path: Path):
+    archive = _make_archive(tmp_path, "PPMS29_1_251126.tar", [3], 8)
+    info = RunInfo.from_source(str(archive))
+    assert info.run_name == _NVX_RUN
+    assert info.url == str(archive.resolve())
+
+
+def test_run_info_from_archive_with_dot_prefix(tmp_path: Path):
+    src = tmp_path / "src"
+    _make_run_folder(src, _NVX_RUN, [3], 8)
+    archive = tmp_path / "x.tar"
+    subprocess.run(["tar", "-cf", str(archive), "-C", str(src / _NVX_RUN / ".."), "."], check=True)
+    assert RunInfo.from_archive(archive).run_name == _NVX_RUN
+
+
+def test_run_info_from_archive_bad_folder_name(tmp_path: Path):
+    (tmp_path / "src" / "not_a_run").mkdir(parents=True)
+    archive = tmp_path / "x.tar"
+    subprocess.run(
+        ["tar", "-cf", str(archive), "-C", str(tmp_path / "src"), "not_a_run"], check=True
+    )
+    with pytest.raises(ValueError, match="top-level folder 'not_a_run'"):
+        RunInfo.from_archive(archive)
+
+
+def test_detect_lanes(tmp_path: Path):
+    from autobcl2fastq.pipeline import detect_lanes
+
+    assert detect_lanes(_make_run_folder(tmp_path, "a", [3], 8)) == ([3], 8)
+    assert detect_lanes(_make_run_folder(tmp_path, "b", [1, 2, 3, 4], 4)) == ([1, 2, 3, 4], 4)
+    assert detect_lanes(tmp_path / "missing") == ([], None)
+
+
+def test_render_time_limit(tmp_settings, tmp_path: Path):
+    assert "#SBATCH --time" not in _render_script(tmp_settings, tmp_path)
+    content = _render_script(tmp_settings, tmp_path, time_limit="24:00:00")
+    assert "#SBATCH --time=24:00:00\n" in content
+
+
+def _local_run(tmp_settings, indices_txt: Path, raw_tsv: Path, archive: Path, **kwargs) -> str:
+    tmp_settings.resources_dir = indices_txt.parent
+    tmp_settings.users_conf_file = None
+    result = DemuxPipeline(tmp_settings).run(
+        str(archive), samplesheet_path=raw_tsv, dry_run=True, **kwargs
+    )
+    assert result == "dry-run"
+    return (tmp_settings.samplesheets_dir / "SampleSheet_261119_0273_B25C2Y5LT4_3.csv").read_text()
+
+
+def test_run_local_archive_single_lane(tmp_settings, indices_txt: Path, raw_tsv: Path, tmp_path):
+    """One NovaSeq X lane in an oddly named tar: extracted in place, Lane column added."""
+    archive = _make_archive(tmp_path, "PPMS29_1_251126.tar", [3], 8)
+    samplesheet = _local_run(tmp_settings, indices_txt, raw_tsv, archive, time_limit="24:00:00")
+
+    # Extracted under runs/<run folder>, archive neither copied nor deleted
+    runs_dir = Path(tmp_settings.working_dir) / "runs"
+    assert sorted(p.name for p in runs_dir.iterdir()) == [_NVX_RUN]
+    assert archive.exists()
+    # Lane auto-detected
+    data = samplesheet.split("[Data]\n")[1].splitlines()
+    assert data[0].startswith("Lane,Sample_ID,")
+    assert data[1:] == [
+        "3,JS1,JS1,,A1,,ATCACG,,ATCACG,JS",
+        "3,JS2,JS2,,A2,,CGATGT,,CGATGT,JS",
+    ]
+    script = (tmp_settings.sbatch_archive_dir / "261119_0273_B25C2Y5LT4_3.sh").read_text()
+    assert f'RUN="{_NVX_RUN}"' in script
+    assert "#SBATCH --time=24:00:00" in script
+
+
+def test_run_local_archive_full_flowcell_no_lane(
+    tmp_settings, indices_txt: Path, raw_tsv: Path, tmp_path
+):
+    archive = _make_archive(tmp_path, "run.tar", [1, 2], 2)
+    samplesheet = _local_run(tmp_settings, indices_txt, raw_tsv, archive)
+    assert "Lane," not in samplesheet
+
+
+def test_run_explicit_lanes_win(tmp_settings, indices_txt: Path, raw_tsv: Path, tmp_path):
+    archive = _make_archive(tmp_path, "run.tar", [3], 8)
+    samplesheet = _local_run(tmp_settings, indices_txt, raw_tsv, archive, lanes=[5])
+    assert "\n5,JS1," in samplesheet
+    assert "\n3,JS1," not in samplesheet
+
+
+def test_run_records_absolute_archive_path(tmp_settings, indices_txt: Path, raw_tsv, tmp_path):
+    archive = _make_archive(tmp_path, "PPMS29_1_251126.tar", [3], 8)
+    tmp_settings.resources_dir = indices_txt.parent
+    tmp_settings.users_conf_file = None
+    with patch.object(DemuxPipeline, "_submit", return_value="42"):
+        DemuxPipeline(tmp_settings).run(str(archive), samplesheet_path=raw_tsv)
+
+    from autobcl2fastq.state import StateDB
+
+    record = StateDB(tmp_settings.db_path).get_run("261119_0273_B25C2Y5LT4_3")
+    assert record.url == str(archive.resolve())
+    assert record.run_name == _NVX_RUN

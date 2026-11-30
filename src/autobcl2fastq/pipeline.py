@@ -1,12 +1,13 @@
 """Pipeline orchestration for autobcl2fastq.
 
 ``DemuxPipeline.run()`` ties together all phases:
-  1. Parse the Biomics URL → :class:`RunInfo`
+  1. Parse the Biomics URL or local archive → :class:`RunInfo`
   2. Fetch + fix the RSG samplesheet
-  3. Download raw BCL data via curl
-  4. Render the Jinja2 sbatch template
-  5. Submit the rendered script via :class:`~rsgutils.slurm.SbatchClient`
-  6. Persist the run to the SQLite state DB
+  3. Download (URL) or extract (local archive) the raw BCL data
+  4. Add a Lane column if the run folder only holds part of the flowcell
+  5. Render the Jinja2 sbatch template
+  6. Submit the rendered script via :class:`~rsgutils.slurm.SbatchClient`
+  7. Persist the run to the SQLite state DB
 """
 
 from __future__ import annotations
@@ -14,6 +15,9 @@ from __future__ import annotations
 import logging
 import re
 import subprocess
+import tarfile
+import xml.etree.ElementTree as ET
+from collections.abc import Sequence
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
@@ -52,21 +56,17 @@ class RunInfo:
         return f"{self.run_date}_{self.run_nb}_{self.run_hash}"
 
     @classmethod
-    def from_url(cls, url: str) -> RunInfo:
-        """Parse a Biomics download URL into a RunInfo.
+    def from_name(cls, run_name: str, url: str) -> RunInfo:
+        """Parse an Illumina run folder name (``DATE_SEQID_RUNNB_RUNHASH``).
 
-        Expected URL pattern::
-
-            https://dl.pasteur.fr/fop/XXXX/230516_VH00537_116_AACLHW3M5__<timestamp>.tar
+        Anything after the 3rd underscore is the run hash, so a NovaSeq X
+        single-lane folder such as ``261119_LH00922_0273_B25C2Y5LT4_3`` gives
+        ``run_hash = "B25C2Y5LT4_3"``.
         """
-        basename = Path(url).name
-        # Strip everything from the double-underscore separator onward
-        run_name = re.split(r"__", basename)[0]
         parts = run_name.split("_", 3)
-        if len(parts) < 4:
+        if len(parts) < 4 or not all(parts):
             raise ValueError(
-                f"Cannot parse run name from URL basename {basename!r}. "
-                "Expected format: DATE_SEQID_RUNNB_RUNHASH"
+                f"Cannot parse run name {run_name!r}. Expected format: DATE_SEQID_RUNNB_RUNHASH"
             )
         run_date, seq_id, run_nb, run_hash = parts
         return cls(
@@ -77,6 +77,80 @@ class RunInfo:
             run_nb=run_nb,
             run_hash=run_hash,
         )
+
+    @classmethod
+    def from_url(cls, url: str) -> RunInfo:
+        """Parse a Biomics download URL into a RunInfo.
+
+        Expected URL pattern::
+
+            https://dl.pasteur.fr/fop/XXXX/230516_VH00537_116_AACLHW3M5__<timestamp>.tar
+
+        Without the ``__`` separator, archive suffixes (``.tar``, ``.BCL.tar``,
+        ``.tar.gz``) are stripped instead.
+        """
+        basename = Path(url).name
+        # Strip everything from the double-underscore separator onward
+        run_name = re.split(r"__", basename)[0]
+        run_name = _ARCHIVE_SUFFIX.sub("", run_name)
+        try:
+            return cls.from_name(run_name, url=url)
+        except ValueError:
+            raise ValueError(
+                f"Cannot parse run name from URL basename {basename!r}. "
+                "Expected format: DATE_SEQID_RUNNB_RUNHASH"
+            ) from None
+
+    @classmethod
+    def from_archive(cls, path: str | Path) -> RunInfo:
+        """Read the run name from the top-level folder inside a local BCL archive.
+
+        Only the first tar header is read, so this is instant even for
+        multi-hundred-GB archives. The archive file name itself is ignored
+        (e.g. ``PPMS29_1_251126.tar`` holding ``261119_LH00922_0273_B25C2Y5LT4_3/``).
+        """
+        path = Path(path).resolve()
+        with tarfile.open(path, "r:*") as tf:
+            member = tf.next()
+            # Skip a bare "./" entry (pathlib drops leading "./" from other names)
+            while member is not None and not Path(member.name).parts:
+                member = tf.next()
+        if member is None:
+            raise ValueError(f"Archive {path} is empty.")
+        top = Path(member.name).parts[0]
+        try:
+            return cls.from_name(top, url=str(path))
+        except ValueError:
+            raise ValueError(
+                f"Cannot parse run name from the top-level folder {top!r} of {path}. "
+                "Expected format: DATE_SEQID_RUNNB_RUNHASH"
+            ) from None
+
+    @classmethod
+    def from_source(cls, source: str) -> RunInfo:
+        """Dispatch: local archive → :meth:`from_archive`, otherwise :meth:`from_url`."""
+        if Path(source).is_file():
+            return cls.from_archive(source)
+        return cls.from_url(source)
+
+
+_ARCHIVE_SUFFIX = re.compile(r"(\.BCL)?\.tar(\.gz)?$", re.IGNORECASE)
+
+
+def detect_lanes(run_dir: Path) -> tuple[list[int], int | None]:
+    """Return (lanes present under ``Data/Intensities/BaseCalls/``, flowcell lane count).
+
+    The lane count comes from ``RunInfo.xml`` (``FlowcellLayout/@LaneCount``)
+    and is ``None`` when it cannot be read.
+    """
+    basecalls = run_dir / "Data" / "Intensities" / "BaseCalls"
+    present = sorted(int(d.name[1:]) for d in basecalls.glob("L[0-9][0-9][0-9]") if d.is_dir())
+    try:
+        layout = ET.parse(run_dir / "RunInfo.xml").find(".//FlowcellLayout")
+        lane_count = int(layout.get("LaneCount"))  # type: ignore[union-attr, arg-type]
+    except (OSError, ET.ParseError, AttributeError, TypeError, ValueError):
+        lane_count = None
+    return present, lane_count
 
 
 # ---------------------------------------------------------------------------
@@ -112,6 +186,8 @@ class DemuxPipeline:
         *,
         samplesheet_path: Path | None = None,
         sequencer: str = "nxq",
+        lanes: Sequence[int] = (),
+        time_limit: str | None = None,
         split_undetermined_top: int = 0,
         dry_run: bool = False,
     ) -> str:
@@ -120,13 +196,21 @@ class DemuxPipeline:
         Parameters
         ----------
         source:
-            Biomics download URL or local path to a BCL ``.tar`` archive.
+            Biomics download URL or local path to a BCL ``.tar`` archive. For a
+            local archive, the run name is read from the folder inside it and
+            the archive is extracted in place (never copied nor deleted).
         samplesheet_path:
-            When provided, skip the SharePoint fetch and use this file
-            directly (must already be in Illumina CSV format with a
-            ``[Header]`` + ``[Data]`` section).
+            Raw RSG TSV (sample_id, barcode_well). When omitted, it is fetched
+            from SharePoint or ``samplesheets_raw/``.
         sequencer:
             FASTQ rename convention: ``nxq`` for NextSeq or ``nvq`` for NovaSeq.
+        lanes:
+            Lanes to demultiplex; adds a ``Lane`` column to the samplesheet.
+            When empty, lanes are detected after extraction: if the run folder
+            only holds some of the flowcell lanes (e.g. one NovaSeq X lane),
+            those lanes are used.
+        time_limit:
+            Slurm ``--time`` for the job (e.g. ``24:00:00``). Defaults to the QOS limit.
         split_undetermined_top:
             When > 0, also split the Undetermined reads into one R1/R2 pair per
             barcode pair, for this many most abundant pairs, under a local
@@ -135,30 +219,50 @@ class DemuxPipeline:
             Render the sbatch script and write it to disk, but do not call
             ``sbatch``.  Returns the string ``"dry-run"``.
         """
-        run_info = RunInfo.from_url(source)
+        run_info = RunInfo.from_source(source)
         log.info("Processing run %s (hash=%s)", run_info.run_name, run_info.run_hash)
 
         settings = self.settings
         settings.ensure_dirs()
 
         # ---- samplesheet ---------------------------------------------------
+        # Validated and written before staging, so a bad samplesheet fails
+        # before a long download/extraction.
         manager = SamplesheetManager(settings)
         if samplesheet_path is None:
-            samplesheet_path = manager.fetch_and_fix(run_info)
+            raw_samplesheet = manager.fetch_raw(run_info)
         else:
-            # User-provided raw TSV needs to be converted to Illumina CSV
             log.info("Processing user-provided samplesheet: %s", samplesheet_path)
-            samplesheet_path = manager.fix(samplesheet_path, run_info)
-        log.info("Using samplesheet: %s", samplesheet_path)
+            raw_samplesheet = samplesheet_path
+        lanes = tuple(lanes)
+        samplesheet_csv = manager.fix(raw_samplesheet, run_info, lanes=lanes)
 
-        # ---- download BCL data -----------------------------------------
+        # ---- stage BCL data --------------------------------------------
         self._stage_bcl(run_info, source)
+
+        # ---- lanes -----------------------------------------------------
+        present, lane_count = detect_lanes(Path(settings.working_dir) / "runs" / run_info.run_name)
+        if lanes:
+            missing = sorted(set(lanes) - set(present))
+            if present and missing:
+                log.warning("Lane(s) %s not found in the run folder (found: %s).", missing, present)
+        elif present and lane_count and len(present) < lane_count:
+            # Without a Lane column, bcl2fastq looks for every flowcell lane and
+            # fails with "No cbcl files found for cycle 1".
+            log.warning(
+                "Run folder only holds lane(s) %s of %d: adding a Lane column to the samplesheet.",
+                present,
+                lane_count,
+            )
+            samplesheet_csv = manager.fix(raw_samplesheet, run_info, lanes=present)
+        log.info("Using samplesheet: %s", samplesheet_csv)
 
         # ---- render sbatch script --------------------------------------
         sbatch_path = self._render(
             run_info,
-            samplesheet_path,
+            samplesheet_csv,
             sequencer=sequencer,
+            time_limit=time_limit,
             split_undetermined_top=split_undetermined_top,
         )
 
@@ -175,10 +279,10 @@ class DemuxPipeline:
         db.insert_run(
             RunRecord(
                 run_id=run_info.run_id,
-                url=source,
+                url=run_info.url,
                 run_name=run_info.run_name,
                 run_hash=run_info.run_hash,
-                samplesheet_path=str(samplesheet_path),
+                samplesheet_path=str(samplesheet_csv),
                 slurm_jobid=job_id,
                 sbatch_path=str(sbatch_path),
                 state="submitted",
@@ -190,21 +294,19 @@ class DemuxPipeline:
     # --------------------------------------------------------------- private
 
     def _stage_bcl(self, run_info: RunInfo, source: str) -> None:
-        """Stage the BCL data locally: download URL or copy local tar archive."""
+        """Unpack the BCL data into ``runs/``.
+
+        A URL is downloaded into ``runs/`` and the tar deleted once extracted.
+        A local archive is extracted in place: never copied, never deleted.
+        """
         runs_dir = Path(self.settings.working_dir) / "runs"
         runs_dir.mkdir(parents=True, exist_ok=True)
 
         source_path = Path(source)
-        tar_file = runs_dir / source_path.name
+        downloaded = not source_path.is_file()
 
-        if source_path.is_file():
-            log.info("Copying local BCL archive to %s", tar_file)
-            if tar_file.resolve() != source_path.resolve():
-                subprocess.run(
-                    ["cp", "--", str(source_path), str(tar_file)],
-                    check=True,
-                )
-        else:
+        if downloaded:
+            tar_file = runs_dir / source_path.name
             log.info("Downloading BCL data to %s", tar_file)
             curl_cmd = ["curl", "-L"]
             if tar_file.exists():
@@ -212,13 +314,16 @@ class DemuxPipeline:
                 curl_cmd += ["-z", str(tar_file)]
             curl_cmd += [source, "-o", str(tar_file)]
             subprocess.run(curl_cmd, check=True)
+        else:
+            tar_file = source_path
 
-        log.info("Unpacking %s", tar_file)
+        log.info("Unpacking %s into %s", tar_file, runs_dir / run_info.run_name)
         subprocess.run(
             ["tar", "-xf", str(tar_file), "--directory", str(runs_dir)],
             check=True,
         )
-        tar_file.unlink(missing_ok=True)
+        if downloaded:
+            tar_file.unlink(missing_ok=True)
 
     def _render(
         self,
@@ -226,6 +331,7 @@ class DemuxPipeline:
         samplesheet_path: Path,
         *,
         sequencer: str = "nxq",
+        time_limit: str | None = None,
         split_undetermined_top: int = 0,
     ) -> Path:
         """Render the sbatch Jinja2 template; write and return the script path."""
@@ -242,6 +348,7 @@ class DemuxPipeline:
             "log_dir": str(settings.log_dir),
             "autobcl2fastq_version": PACKAGE_VERSION,
             "sequencer": sequencer,
+            "time_limit": time_limit,
             "split_undetermined_top": split_undetermined_top,
             "submitted_at": datetime.now(timezone.utc).isoformat(timespec="seconds"),
         }

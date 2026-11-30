@@ -146,3 +146,21 @@ def test_fix_raises_on_unknown_barcode(tmp_settings, indices_txt: Path, tmp_path
     run_info = _run_info()
     with pytest.raises(ValueError, match="validation failed"):
         manager.fix(bad_tsv, run_info)
+
+
+def test_fix_writes_lane_column(tmp_settings, indices_txt: Path, raw_tsv: Path):
+    """With lanes, every sample is listed once per lane behind a Lane column."""
+    manager = _make_manager(tmp_settings, indices_txt)
+    tmp_settings.users_conf_file = None
+    content = manager.fix(raw_tsv, _run_info(), lanes=(3, 5)).read_text()
+    data = content.split("[Data]\n")[1].splitlines()
+    assert data[0] == (
+        "Lane,Sample_ID,Sample_Name,Sample_Plate,Sample_Well,"
+        "I7_Index_ID,index,I5_Index_ID,index2,Sample_Project"
+    )
+    assert [line.split(",")[:2] for line in data[1:]] == [
+        ["3", "JS1"],
+        ["3", "JS2"],
+        ["5", "JS1"],
+        ["5", "JS2"],
+    ]

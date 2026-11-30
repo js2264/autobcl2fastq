@@ -3,7 +3,9 @@
 from __future__ import annotations
 
 import logging
+import re
 import sys
+import tarfile
 from pathlib import Path
 
 import rich_click as click
@@ -128,12 +130,27 @@ def _validate_url(
     return value
 
 
+_SLURM_TIME = re.compile(r"(\d+-)?\d+(:\d{1,2}){0,2}")
+
+
+def _validate_time(
+    ctx: click.Context,  # noqa: ARG001
+    param: click.Parameter,  # noqa: ARG001
+    value: str | None,
+) -> str | None:
+    """Validate --time against the Slurm formats ([D-]HH:MM:SS, MM, D-HH, ...)."""
+    if value is None or _SLURM_TIME.fullmatch(value):
+        return value
+    raise click.BadParameter(f"{value!r} is not a Slurm time (e.g. 24:00:00, 1-00:00:00, 90).")
+
+
 @cli.command("run")
 @click.option(
     "--url",
     required=True,
     callback=_validate_url,
-    help="Biomics download URL or local path to a BCL .tar archive.",
+    help="Biomics download URL or local path to a BCL .tar archive "
+    "(run name read from the folder inside the archive, whatever its file name).",
 )
 @click.option(
     "--samplesheet",
@@ -148,6 +165,36 @@ def _validate_url(
     show_default=True,
     help="Sequencer type controlling FASTQ rename convention.",
 )
+@click.option(
+    "--lane",
+    "lanes",
+    type=click.IntRange(min=1),
+    multiple=True,
+    help="Lane(s) to demultiplex (repeatable); adds a Lane column to the samplesheet. "
+    "By default, detected after extraction when the run folder only holds part of the "
+    "flowcell (e.g. a single NovaSeq X lane).",
+)
+@click.option("--partition", default=None, help="Slurm partition (default: hpc.partition).")
+@click.option(
+    "--qos",
+    default=None,
+    help="Slurm QOS (default: hpc.qos). 'fast' is capped at 2 h: use 'normal' for "
+    "NovaSeq runs (and --partition common, as 'dedicated' refuses it).",
+)
+@click.option(
+    "--time",
+    "time_limit",
+    default=None,
+    callback=_validate_time,
+    help="Slurm time limit, e.g. 24:00:00 (default: the QOS limit).",
+)
+@click.option(
+    "--cpus",
+    type=click.IntRange(min=3),
+    default=None,
+    help="Slurm --cpus-per-task; FastQC/fastq_screen use cpus - 2 threads (default: hpc.cpus_per_task).",
+)
+@click.option("--mem", default=None, help="Slurm --mem, e.g. 128G (default: hpc.mem).")
 @click.option(
     "--split-undetermined",
     is_flag=True,
@@ -167,19 +214,51 @@ def run_cmd(
     url: str,
     samplesheet: Path | None,
     sequencer: str,
+    lanes: tuple[int, ...],
+    partition: str | None,
+    qos: str | None,
+    time_limit: str | None,
+    cpus: int | None,
+    mem: str | None,
     split_undetermined: bool,
     split_undetermined_top: int,
     dry_run: bool,
 ) -> None:
-    """Manually trigger demultiplexing of a single Biomics run."""
+    """Manually trigger demultiplexing of a single run (Biomics URL or local archive).
+
+    \b
+    Example, one NovaSeq X lane from a local archive:
+      autobcl2fastq run --url PPMS29_1_251126.tar \\
+          --samplesheet PPMS29_1_251126.samplesheet.csv --sequencer nvq \\
+          --partition common --qos normal --time 24:00:00
+    """
     from .notifier import Notifier
     from .pipeline import DemuxPipeline, RunInfo
 
     settings: Settings = ctx.obj["settings"]
+    hpc_overrides = {
+        key: value
+        for key, value in {
+            "partition": partition,
+            "qos": qos,
+            "cpus_per_task": cpus,
+            "threads": cpus - 2 if cpus else None,
+            "mem": mem,
+        }.items()
+        if value is not None
+    }
+    if hpc_overrides:
+        settings = settings.model_copy(
+            update={"hpc": settings.hpc.model_copy(update=hpc_overrides)}
+        )
     pipeline = DemuxPipeline(settings)
 
     source = url
-    run_info = RunInfo.from_url(source)
+    try:
+        run_info = RunInfo.from_source(source)
+    except (OSError, ValueError, tarfile.TarError) as exc:
+        console.print(f"[red]Error: {exc}[/red]")
+        sys.exit(1)
     notifier = Notifier(settings)
 
     try:
@@ -187,6 +266,8 @@ def run_cmd(
             source,
             samplesheet_path=samplesheet,
             sequencer=sequencer,
+            lanes=lanes,
+            time_limit=time_limit,
             split_undetermined_top=split_undetermined_top if split_undetermined else 0,
             dry_run=dry_run,
         )
