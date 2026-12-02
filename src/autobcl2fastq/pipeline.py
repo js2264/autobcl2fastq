@@ -20,7 +20,7 @@ import xml.etree.ElementTree as ET
 from collections.abc import Sequence
 from dataclasses import dataclass
 from datetime import datetime, timezone
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 
 from jinja2 import Environment, FileSystemLoader, StrictUndefined
 
@@ -137,6 +137,17 @@ class RunInfo:
 _ARCHIVE_SUFFIX = re.compile(r"(\.BCL)?\.tar(\.gz)?$", re.IGNORECASE)
 
 
+def delivery_dir(reads_dir: str, sequencer: str) -> str:
+    """Remote folder the FASTQs are synced to.
+
+    ``reads_dir`` is the NextSeq folder (``.../Rsg_reads/nextseq_runs/``): NovaSeq runs
+    (``nvq``) go to the ``novaseq_runs`` folder next to it.
+    """
+    if sequencer == "nvq":
+        return f"{PurePosixPath(reads_dir).parent / 'novaseq_runs'}/"
+    return reads_dir
+
+
 def detect_lanes(run_dir: Path) -> tuple[list[int], int | None]:
     """Return (lanes present under ``Data/Intensities/BaseCalls/``, flowcell lane count).
 
@@ -189,6 +200,7 @@ class DemuxPipeline:
         lanes: Sequence[int] = (),
         time_limit: str | None = None,
         split_undetermined_top: int = 0,
+        reads_dir: str | None = None,
         dry_run: bool = False,
     ) -> str:
         """Full pipeline. Returns the Slurm job ID (or ``"dry-run"``).
@@ -203,7 +215,9 @@ class DemuxPipeline:
             Raw RSG TSV (sample_id, barcode_well). When omitted, it is fetched
             from SharePoint or ``samplesheets_raw/``.
         sequencer:
-            FASTQ rename convention: ``nxq`` for NextSeq or ``nvq`` for NovaSeq.
+            FASTQ rename convention: ``nxq`` for NextSeq or ``nvq`` for NovaSeq. Also picks
+            the delivery folder: ``reads_dir`` for ``nxq``, the ``novaseq_runs`` folder next
+            to it for ``nvq`` (see :func:`delivery_dir`).
         lanes:
             Lanes to demultiplex; adds a ``Lane`` column to the samplesheet.
             When empty, lanes are detected after extraction: if the run folder
@@ -215,6 +229,8 @@ class DemuxPipeline:
             When > 0, also split the Undetermined reads into one R1/R2 pair per
             barcode pair, for this many most abundant pairs, under a local
             ``Undetermined/`` folder (not synced to sftpcampus).
+        reads_dir:
+            Remote folder to sync the FASTQs to, instead of the one picked by ``sequencer``.
         dry_run:
             Render the sbatch script and write it to disk, but do not call
             ``sbatch``.  Returns the string ``"dry-run"``.
@@ -258,12 +274,15 @@ class DemuxPipeline:
         log.info("Using samplesheet: %s", samplesheet_csv)
 
         # ---- render sbatch script --------------------------------------
+        destination = reads_dir or delivery_dir(settings.reads_dir, sequencer)
+        log.info("Reads will be synced to %s:%s", settings.ssh_hostname, destination)
         sbatch_path = self._render(
             run_info,
             samplesheet_csv,
             sequencer=sequencer,
             time_limit=time_limit,
             split_undetermined_top=split_undetermined_top,
+            reads_dir=destination,
         )
 
         # ---- submit to Slurm -------------------------------------------
@@ -333,6 +352,7 @@ class DemuxPipeline:
         sequencer: str = "nxq",
         time_limit: str | None = None,
         split_undetermined_top: int = 0,
+        reads_dir: str | None = None,
     ) -> Path:
         """Render the sbatch Jinja2 template; write and return the script path."""
         settings = self.settings
@@ -341,7 +361,7 @@ class DemuxPipeline:
             "hpc": settings.hpc,
             "ssh_hostname": settings.ssh_hostname,
             "working_dir": settings.working_dir,
-            "destination": settings.reads_dir,
+            "destination": reads_dir or delivery_dir(settings.reads_dir, sequencer),
             "email": settings.mail.address,
             "samplesheet_path": str(samplesheet_path),
             "resources_dir": str(settings.resolved_resources_dir),

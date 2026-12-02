@@ -51,8 +51,23 @@ def test_run_slurm_overrides(tmp_path: Path, indices_txt: Path, raw_tsv: Path):
         "#SBATCH --mem=128G\n",
         'THREADS="38"\n',
         "_nvq_",
+        'DESTINATION="/pasteur/gaia/projets/p02/Rsg_reads/novaseq_runs/"\n',
     ):
         assert line in script
+
+
+def test_run_reads_dir_override(tmp_path: Path, indices_txt: Path, raw_tsv: Path):
+    archive = _make_archive(tmp_path, "run.tar", [3], 8)
+    result = _invoke(
+        tmp_path,
+        indices_txt,
+        *("--url", str(archive), "--samplesheet", str(raw_tsv), "--sequencer", "nvq"),
+        *("--reads-dir", "/pasteur/elsewhere/", "--dry-run"),
+    )
+    assert result.exit_code == 0, result.output
+
+    script = (tmp_path / "data" / "sbatch" / "261119_0273_B25C2Y5LT4_3.sh").read_text()
+    assert 'DESTINATION="/pasteur/elsewhere/"\n' in script
 
 
 def test_run_defaults_untouched(tmp_path: Path, indices_txt: Path, raw_tsv: Path):
@@ -67,6 +82,7 @@ def test_run_defaults_untouched(tmp_path: Path, indices_txt: Path, raw_tsv: Path
     assert "#SBATCH --cpus-per-task=20\n" in script
     assert 'THREADS="18"\n' in script
     assert "#SBATCH --time" not in script
+    assert 'DESTINATION="/pasteur/gaia/projets/p02/Rsg_reads/nextseq_runs/"\n' in script
 
 
 def test_run_rejects_bad_time(tmp_path: Path, indices_txt: Path, raw_tsv: Path):

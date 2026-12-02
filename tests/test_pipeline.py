@@ -12,7 +12,7 @@ from unittest.mock import patch
 
 import pytest
 
-from autobcl2fastq.pipeline import DemuxPipeline, RunInfo
+from autobcl2fastq.pipeline import DemuxPipeline, RunInfo, delivery_dir
 
 # ---------------------------------------------------------------------------
 # RunInfo
@@ -165,6 +165,47 @@ def test_render_sequencer_nvq(tmp_settings, tmp_path: Path):
 
     assert "_nvq_\\1" in content
     assert "_nxq_" not in content
+
+
+# ---------------------------------------------------------------------------
+# Delivery folder
+# ---------------------------------------------------------------------------
+
+_NEXTSEQ = "/pasteur/gaia/projets/p02/Rsg_reads/nextseq_runs/"
+_NOVASEQ = "/pasteur/gaia/projets/p02/Rsg_reads/novaseq_runs/"
+
+
+@pytest.mark.parametrize(
+    ("reads_dir", "sequencer", "expected"),
+    [
+        (_NEXTSEQ, "nxq", _NEXTSEQ),
+        (_NEXTSEQ, "nvq", _NOVASEQ),
+        (_NEXTSEQ.rstrip("/"), "nvq", _NOVASEQ),
+        ("/pasteur/reads/", "nvq", "/pasteur/novaseq_runs/"),
+    ],
+)
+def test_delivery_dir(reads_dir: str, sequencer: str, expected: str):
+    assert delivery_dir(reads_dir, sequencer) == expected
+
+
+@pytest.mark.parametrize(
+    ("sequencer", "override", "expected"),
+    [("nxq", None, _NEXTSEQ), ("nvq", None, _NOVASEQ), ("nvq", "/elsewhere/", "/elsewhere/")],
+)
+def test_render_destination(tmp_settings, tmp_path: Path, sequencer, override, expected):
+    """NovaSeq runs are synced to novaseq_runs/ unless a reads_dir is given."""
+    ss = tmp_path / "ss.csv"
+    ss.write_text("")
+    tmp_settings.resources_dir = tmp_path
+    tmp_settings.reads_dir = _NEXTSEQ
+    tmp_settings.ensure_dirs()
+
+    pipeline = DemuxPipeline(tmp_settings)
+    content = pipeline._render(
+        RunInfo.from_url(_URL), ss, sequencer=sequencer, reads_dir=override
+    ).read_text()
+
+    assert f'DESTINATION="{expected}"\n' in content
 
 
 # ---------------------------------------------------------------------------

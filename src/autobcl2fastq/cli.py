@@ -163,7 +163,14 @@ def _validate_time(
     type=click.Choice(["nxq", "nvq"], case_sensitive=False),
     default="nxq",
     show_default=True,
-    help="Sequencer type controlling FASTQ rename convention.",
+    help="Sequencer type controlling FASTQ rename convention and delivery folder "
+    "(nvq: the novaseq_runs folder next to reads_dir).",
+)
+@click.option(
+    "--reads-dir",
+    default=None,
+    help="Remote folder the FASTQs are synced to (default: reads_dir for nxq, "
+    "its novaseq_runs sibling for nvq).",
 )
 @click.option(
     "--lane",
@@ -214,6 +221,7 @@ def run_cmd(
     url: str,
     samplesheet: Path | None,
     sequencer: str,
+    reads_dir: str | None,
     lanes: tuple[int, ...],
     partition: str | None,
     qos: str | None,
@@ -269,6 +277,7 @@ def run_cmd(
             lanes=lanes,
             time_limit=time_limit,
             split_undetermined_top=split_undetermined_top if split_undetermined else 0,
+            reads_dir=reads_dir,
             dry_run=dry_run,
         )
     except Exception as exc:
