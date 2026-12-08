@@ -127,10 +127,27 @@ class RunInfo:
             ) from None
 
     @classmethod
+    def from_run_folder(cls, path: str | Path) -> RunInfo:
+        """Read the run name from an already extracted run folder (e.g. ``runs/<run>/``)."""
+        path = Path(path).resolve()
+        if not (path / "RunInfo.xml").is_file():
+            raise ValueError(f"{path} is not a run folder: it has no RunInfo.xml.")
+        try:
+            return cls.from_name(path.name, url=str(path))
+        except ValueError:
+            raise ValueError(
+                f"Cannot parse run name from the folder name {path.name!r}. "
+                "Expected format: DATE_SEQID_RUNNB_RUNHASH"
+            ) from None
+
+    @classmethod
     def from_source(cls, source: str) -> RunInfo:
-        """Dispatch: local archive → :meth:`from_archive`, otherwise :meth:`from_url`."""
+        """Dispatch: local archive → :meth:`from_archive`, run folder →
+        :meth:`from_run_folder`, otherwise :meth:`from_url`."""
         if Path(source).is_file():
             return cls.from_archive(source)
+        if Path(source).is_dir():
+            return cls.from_run_folder(source)
         return cls.from_url(source)
 
 
@@ -208,9 +225,11 @@ class DemuxPipeline:
         Parameters
         ----------
         source:
-            Biomics download URL or local path to a BCL ``.tar`` archive. For a
-            local archive, the run name is read from the folder inside it and
-            the archive is extracted in place (never copied nor deleted).
+            Biomics download URL, local path to a BCL ``.tar`` archive, or an
+            already extracted run folder. For a local archive, the run name is
+            read from the folder inside it and the archive is extracted in place
+            (never copied nor deleted). A run folder is used as it is: when it
+            is not ``runs/<run>/`` already, ``runs/<run>`` links to it.
         samplesheet_path:
             Raw RSG TSV (sample_id, barcode_well). When omitted, it is fetched
             from SharePoint or ``samplesheets_raw/``.
@@ -317,11 +336,16 @@ class DemuxPipeline:
 
         A URL is downloaded into ``runs/`` and the tar deleted once extracted.
         A local archive is extracted in place: never copied, never deleted.
+        An extracted run folder is used as it is; one outside ``runs/`` is
+        linked from ``runs/<run>``, never copied.
         """
         runs_dir = Path(self.settings.working_dir) / "runs"
         runs_dir.mkdir(parents=True, exist_ok=True)
 
         source_path = Path(source)
+        if source_path.is_dir():
+            self._link_run_folder(source_path, runs_dir / run_info.run_name)
+            return
         downloaded = not source_path.is_file()
 
         if downloaded:
@@ -343,6 +367,23 @@ class DemuxPipeline:
         )
         if downloaded:
             tar_file.unlink(missing_ok=True)
+
+    @staticmethod
+    def _link_run_folder(run_dir: Path, target: Path) -> None:
+        """Make ``target`` (``runs/<run>``) the extracted ``run_dir``, without copying it.
+
+        Raises :exc:`FileExistsError` if ``target`` already holds another folder.
+        """
+        if target.exists() and target.resolve() == run_dir.resolve():
+            log.info("Run folder already in place: %s", target)
+            return
+        if target.exists() or target.is_symlink():
+            raise FileExistsError(
+                f"{target} already exists and is not {run_dir.resolve()}: "
+                "move it away, or pass it as the run folder."
+            )
+        target.symlink_to(run_dir.resolve(), target_is_directory=True)
+        log.info("Linked run folder %s -> %s", target, run_dir.resolve())
 
     def _render(
         self,

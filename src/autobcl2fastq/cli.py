@@ -117,16 +117,16 @@ def _validate_url(
     param: click.Parameter,  # noqa: ARG001
     value: str | None,
 ) -> str | None:
-    """Validate --url: accept remote URLs or existing local tar files."""
+    """Validate --url: accept remote URLs, existing local tar files or run folders."""
     if value is None:
         return None
     if value.startswith(("http://", "https://", "ftp://")):
         return value
     path = Path(value)
     if not path.exists():
-        raise click.BadParameter(f"URL or archive file does not exist: {value}")
-    if not path.is_file():
-        raise click.BadParameter(f"Archive path is not a file: {value}")
+        raise click.BadParameter(f"URL, archive or run folder does not exist: {value}")
+    if not (path.is_file() or path.is_dir()):
+        raise click.BadParameter(f"Not an archive file nor a run folder: {value}")
     return value
 
 
@@ -149,8 +149,9 @@ def _validate_time(
     "--url",
     required=True,
     callback=_validate_url,
-    help="Biomics download URL or local path to a BCL .tar archive "
-    "(run name read from the folder inside the archive, whatever its file name).",
+    help="Biomics download URL, local path to a BCL .tar archive "
+    "(run name read from the folder inside the archive, whatever its file name), "
+    "or an extracted run folder (used in place; linked from runs/ if elsewhere).",
 )
 @click.option(
     "--samplesheet",
@@ -232,13 +233,18 @@ def run_cmd(
     split_undetermined_top: int,
     dry_run: bool,
 ) -> None:
-    """Manually trigger demultiplexing of a single run (Biomics URL or local archive).
+    """Manually trigger demultiplexing of a single run (Biomics URL, local archive or run folder).
 
     \b
     Example, one NovaSeq X lane from a local archive:
       autobcl2fastq run --url PPMS29_1_251126.tar \\
           --samplesheet PPMS29_1_251126.samplesheet.csv --sequencer nvq \\
           --partition common --qos normal --time 24:00:00
+
+    \b
+    Example, a run already extracted in runs/ (e.g. after its URL expired):
+      autobcl2fastq run --url runs/261104_VH01685_563_AAJKH22M5 \\
+          --samplesheet rsgsheet_AAJKH22M5.tsv
     """
     from .notifier import Notifier
     from .pipeline import DemuxPipeline, RunInfo

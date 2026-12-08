@@ -102,3 +102,22 @@ def test_run_unparseable_archive(tmp_path: Path, indices_txt: Path, raw_tsv: Pat
     result = _invoke(tmp_path, indices_txt, "--url", str(bad), "--samplesheet", str(raw_tsv))
     assert result.exit_code == 1
     assert "Error" in result.output
+
+
+def test_run_accepts_run_folder(tmp_path: Path, indices_txt: Path, raw_tsv: Path):
+    from .test_pipeline import _NVX_RUN, _make_run_folder
+
+    run_dir = _make_run_folder(tmp_path / "work" / "runs", _NVX_RUN, [3], 8)
+    result = _invoke(
+        tmp_path, indices_txt, "--url", str(run_dir), "--samplesheet", str(raw_tsv), "--dry-run"
+    )
+    assert result.exit_code == 0, result.output
+    assert (tmp_path / "data" / "sbatch" / "261119_0273_B25C2Y5LT4_3.sh").exists()
+
+
+def test_run_missing_source(tmp_path: Path, indices_txt: Path, raw_tsv: Path):
+    result = _invoke(
+        tmp_path, indices_txt, "--url", str(tmp_path / "nope"), "--samplesheet", str(raw_tsv)
+    )
+    assert result.exit_code == 2
+    assert "does not exist" in result.output

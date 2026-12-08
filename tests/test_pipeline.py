@@ -487,3 +487,65 @@ def test_run_records_absolute_archive_path(tmp_settings, indices_txt: Path, raw_
     record = StateDB(tmp_settings.db_path).get_run("261119_0273_B25C2Y5LT4_3")
     assert record.url == str(archive.resolve())
     assert record.run_name == _NVX_RUN
+
+
+# ---------------------------------------------------------------------------
+# Extracted run folders (e.g. a Biomics URL that expired)
+# ---------------------------------------------------------------------------
+
+
+def test_run_info_from_run_folder(tmp_path: Path):
+    run_dir = _make_run_folder(tmp_path, _NVX_RUN, [3], 8)
+    info = RunInfo.from_source(str(run_dir))
+    assert info.run_name == _NVX_RUN
+    assert info.run_hash == "B25C2Y5LT4_3"
+    assert info.url == str(run_dir.resolve())
+
+
+def test_run_info_from_folder_without_runinfo(tmp_path: Path):
+    (tmp_path / _NVX_RUN).mkdir()
+    with pytest.raises(ValueError, match="no RunInfo.xml"):
+        RunInfo.from_source(str(tmp_path / _NVX_RUN))
+
+
+def test_run_info_from_badly_named_run_folder(tmp_path: Path):
+    run_dir = _make_run_folder(tmp_path, "not_a_run", [1], 1)
+    with pytest.raises(ValueError, match="Cannot parse run name"):
+        RunInfo.from_source(str(run_dir))
+
+
+def test_run_run_folder_in_runs_used_in_place(
+    tmp_settings, indices_txt: Path, raw_tsv: Path, tmp_path
+):
+    runs_dir = Path(tmp_settings.working_dir) / "runs"
+    run_dir = _make_run_folder(runs_dir, _NVX_RUN, [3], 8)
+    with patch("subprocess.run") as run:
+        samplesheet = _local_run(tmp_settings, indices_txt, raw_tsv, run_dir)
+    run.assert_not_called()  # nothing downloaded nor extracted
+    assert sorted(p.name for p in runs_dir.iterdir()) == [_NVX_RUN]
+    assert not (runs_dir / _NVX_RUN).is_symlink()
+    assert "\n3,JS1," in samplesheet  # lane still detected
+    script = (tmp_settings.sbatch_archive_dir / "261119_0273_B25C2Y5LT4_3.sh").read_text()
+    assert f'RUN="{_NVX_RUN}"' in script
+
+
+def test_run_run_folder_elsewhere_is_linked(
+    tmp_settings, indices_txt: Path, raw_tsv: Path, tmp_path
+):
+    run_dir = _make_run_folder(tmp_path / "elsewhere", _NVX_RUN, [3], 8)
+    _local_run(tmp_settings, indices_txt, raw_tsv, run_dir)
+    target = Path(tmp_settings.working_dir) / "runs" / _NVX_RUN
+    assert target.is_symlink()
+    assert target.resolve() == run_dir.resolve()
+    # A second run reuses the link
+    _local_run(tmp_settings, indices_txt, raw_tsv, run_dir)
+    assert target.resolve() == run_dir.resolve()
+
+
+def test_run_run_folder_refuses_another_folder_in_runs(
+    tmp_settings, indices_txt: Path, raw_tsv: Path, tmp_path
+):
+    _make_run_folder(Path(tmp_settings.working_dir) / "runs", _NVX_RUN, [3], 8)
+    run_dir = _make_run_folder(tmp_path / "elsewhere", _NVX_RUN, [3], 8)
+    with pytest.raises(FileExistsError, match="already exists"):
+        _local_run(tmp_settings, indices_txt, raw_tsv, run_dir)
