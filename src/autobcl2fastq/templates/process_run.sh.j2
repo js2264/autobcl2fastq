@@ -67,6 +67,9 @@ bcl2fastq \
     -o "${WORKING_DIR}/fastq/${RUN_ID}/" \
     --sample-sheet "${SAMPLESHEET}" \
     --create-fastq-for-index-reads \
+{%- if barcode_mismatches %}
+    --barcode-mismatches {{ barcode_mismatches }} \
+{%- endif %}
     --loading-threads 6 \
     --processing-threads 6 \
     --writing-threads 6

@@ -549,3 +549,31 @@ def test_run_run_folder_refuses_another_folder_in_runs(
     run_dir = _make_run_folder(tmp_path / "elsewhere", _NVX_RUN, [3], 8)
     with pytest.raises(FileExistsError, match="already exists"):
         _local_run(tmp_settings, indices_txt, raw_tsv, run_dir)
+
+
+# ---------------------------------------------------------------------------
+# bcl2fastq --barcode-mismatches (e.g. N calls in two cycles of the i7 read)
+# ---------------------------------------------------------------------------
+
+
+def test_render_barcode_mismatches_default(tmp_settings, tmp_path: Path):
+    bcl2fastq = _step_code(_render_script(tmp_settings, tmp_path), "1")
+    assert "--barcode-mismatches" not in bcl2fastq
+    assert "--create-fastq-for-index-reads \\\n    --loading-threads 6 \\\n" in bcl2fastq
+
+
+def test_render_barcode_mismatches(tmp_settings, tmp_path: Path):
+    script = _render_script(tmp_settings, tmp_path, barcode_mismatches="2,1")
+    bcl2fastq = _step_code(script, "1")
+    assert (
+        "--create-fastq-for-index-reads \\\n"
+        "    --barcode-mismatches 2,1 \\\n"
+        "    --loading-threads 6 \\\n"
+    ) in bcl2fastq
+
+
+def test_run_passes_barcode_mismatches(tmp_settings, indices_txt: Path, raw_tsv: Path, tmp_path):
+    archive = _make_archive(tmp_path, "run.tar", [3], 8)
+    _local_run(tmp_settings, indices_txt, raw_tsv, archive, barcode_mismatches="2,1")
+    script = (tmp_settings.sbatch_archive_dir / "261119_0273_B25C2Y5LT4_3.sh").read_text()
+    assert "    --barcode-mismatches 2,1 \\\n" in script

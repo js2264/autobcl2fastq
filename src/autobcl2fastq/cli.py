@@ -130,6 +130,22 @@ def _validate_url(
     return value
 
 
+_BARCODE_MISMATCHES = re.compile(r"[012](,[012])*")
+
+
+def _validate_barcode_mismatches(
+    ctx: click.Context,  # noqa: ARG001
+    param: click.Parameter,  # noqa: ARG001
+    value: str | None,
+) -> str | None:
+    """Validate --barcode-mismatches as bcl2fastq takes it: 0, 1 or 2 per index read."""
+    if value is None or _BARCODE_MISMATCHES.fullmatch(value):
+        return value
+    raise click.BadParameter(
+        f"{value!r}: give 0, 1 or 2 mismatches, comma-separated per index read (e.g. 2,1)."
+    )
+
+
 _SLURM_TIME = re.compile(r"(\d+-)?\d+(:\d{1,2}){0,2}")
 
 
@@ -215,6 +231,13 @@ def _validate_time(
     show_default=True,
     help="Number of most abundant undetermined barcode pairs to split out.",
 )
+@click.option(
+    "--barcode-mismatches",
+    default=None,
+    callback=_validate_barcode_mismatches,
+    help="Mismatches bcl2fastq allows per index, comma-separated per index read "
+    "(e.g. 2,1 when the i7 read has two cycles of N calls). Default: bcl2fastq's, 1.",
+)
 @click.option("--dry-run", is_flag=True, help="Render the sbatch script but do not submit.")
 @click.pass_context
 def run_cmd(
@@ -231,6 +254,7 @@ def run_cmd(
     mem: str | None,
     split_undetermined: bool,
     split_undetermined_top: int,
+    barcode_mismatches: str | None,
     dry_run: bool,
 ) -> None:
     """Manually trigger demultiplexing of a single run (Biomics URL, local archive or run folder).
@@ -284,6 +308,7 @@ def run_cmd(
             time_limit=time_limit,
             split_undetermined_top=split_undetermined_top if split_undetermined else 0,
             reads_dir=reads_dir,
+            barcode_mismatches=barcode_mismatches,
             dry_run=dry_run,
         )
     except Exception as exc:

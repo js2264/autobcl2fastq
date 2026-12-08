@@ -218,6 +218,7 @@ class DemuxPipeline:
         time_limit: str | None = None,
         split_undetermined_top: int = 0,
         reads_dir: str | None = None,
+        barcode_mismatches: str | None = None,
         dry_run: bool = False,
     ) -> str:
         """Full pipeline. Returns the Slurm job ID (or ``"dry-run"``).
@@ -250,6 +251,10 @@ class DemuxPipeline:
             ``Undetermined/`` folder (not synced to sftpcampus).
         reads_dir:
             Remote folder to sync the FASTQs to, instead of the one picked by ``sequencer``.
+        barcode_mismatches:
+            bcl2fastq ``--barcode-mismatches``: mismatches allowed per index,
+            comma-separated per index read (e.g. ``"2,1"``). ``None`` keeps
+            bcl2fastq's default (1).
         dry_run:
             Render the sbatch script and write it to disk, but do not call
             ``sbatch``.  Returns the string ``"dry-run"``.
@@ -302,6 +307,7 @@ class DemuxPipeline:
             time_limit=time_limit,
             split_undetermined_top=split_undetermined_top,
             reads_dir=destination,
+            barcode_mismatches=barcode_mismatches,
         )
 
         # ---- submit to Slurm -------------------------------------------
@@ -394,6 +400,7 @@ class DemuxPipeline:
         time_limit: str | None = None,
         split_undetermined_top: int = 0,
         reads_dir: str | None = None,
+        barcode_mismatches: str | None = None,
     ) -> Path:
         """Render the sbatch Jinja2 template; write and return the script path."""
         settings = self.settings
@@ -411,6 +418,7 @@ class DemuxPipeline:
             "sequencer": sequencer,
             "time_limit": time_limit,
             "split_undetermined_top": split_undetermined_top,
+            "barcode_mismatches": barcode_mismatches,
             "submitted_at": datetime.now(timezone.utc).isoformat(timespec="seconds"),
         }
         rendered = self._jinja.get_template("process_run.sh.j2").render(**ctx)

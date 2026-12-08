@@ -5,6 +5,7 @@ from __future__ import annotations
 from pathlib import Path
 from unittest.mock import patch
 
+import pytest
 import yaml
 from click.testing import CliRunner
 
@@ -121,3 +122,31 @@ def test_run_missing_source(tmp_path: Path, indices_txt: Path, raw_tsv: Path):
     )
     assert result.exit_code == 2
     assert "does not exist" in result.output
+
+
+def test_run_barcode_mismatches(tmp_path: Path, indices_txt: Path, raw_tsv: Path):
+    archive = _make_archive(tmp_path, "run.tar", [3], 8)
+    result = _invoke(
+        tmp_path,
+        indices_txt,
+        *("--url", str(archive), "--samplesheet", str(raw_tsv)),
+        *("--barcode-mismatches", "2,1", "--dry-run"),
+    )
+    assert result.exit_code == 0, result.output
+    script = (tmp_path / "data" / "sbatch" / "261119_0273_B25C2Y5LT4_3.sh").read_text()
+    assert "    --barcode-mismatches 2,1 \\\n" in script
+
+
+@pytest.mark.parametrize("value", ["3", "2,", "2;1", "two", "2,1,3"])
+def test_run_rejects_bad_barcode_mismatches(
+    tmp_path: Path, indices_txt: Path, raw_tsv: Path, value: str
+):
+    archive = _make_archive(tmp_path, "run.tar", [3], 8)
+    result = _invoke(
+        tmp_path,
+        indices_txt,
+        *("--url", str(archive), "--samplesheet", str(raw_tsv)),
+        *("--barcode-mismatches", value),
+    )
+    assert result.exit_code == 2
+    assert "comma-separated per index read" in result.output
