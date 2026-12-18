@@ -70,6 +70,60 @@ def _index_designs(
 
 
 # ---------------------------------------------------------------------------
+# Fitting indices of different lengths to the index reads
+# ---------------------------------------------------------------------------
+
+# Bases read after an index that is shorter than its index read: the P7
+# adapter after an i7 without UMI, the P5 adapter after an i5 (reverse-complement
+# workflow: NextSeq 1000/2000, NovaSeq X, as for the i5 orientation of indices.txt).
+# Padded with them (AT / GT), an 8-nt index shares a 10-cycle read with 10-nt ones.
+_AFTER_I7 = "ATCTCGTATGCCGTCTTCTGCTTG"
+_AFTER_I5 = "GTGTAGATCTCGGTGGTCGCCGTATCATT"
+
+
+@dataclass(frozen=True)
+class IndexPlan:
+    """How the samplesheet indices fit the run's index reads."""
+
+    # Every i7 / i5 is cut, or padded with the adapter bases read after it, to
+    # this length. None: unknown index cycles, indices left as they are.
+    i7_length: int | None
+    i5_length: int | None
+    # UMI kit of the run, and the samples whose indices carry no UMI
+    umi: UmiDesign | None = None
+    plain_samples: tuple[str, ...] = ()
+
+
+def _index_plan(
+    rows: list[tuple[str, str]],
+    indices: dict[str, tuple[str, str]],
+    index_cycles: Sequence[int] = (),
+) -> IndexPlan:
+    """Demultiplex on the longest index that every sample can fill in the cycles read.
+
+    Shorter indices are padded with the adapter bases the sequencer reads after
+    them; a UMI kit's i7 is never padded (its UMI follows), so it caps the i7 length.
+    """
+    designs = _index_designs(rows, indices)
+    umi = next((design for design in designs if design), None)
+    pairs = [indices[well] for _, well in rows if well in indices]
+    i7_cycles, i5_cycles = (*index_cycles, None, None)[:2]
+    i7_length = i5_length = None
+    if i7_cycles and pairs:
+        longest = max(len(split_umi(i7)[0]) for i7, _ in pairs)
+        i7_length = min(i7_cycles, longest, umi.i7_length if umi else longest)
+    if i5_cycles and pairs:
+        i5_length = min(i5_cycles, max(len(i5) for _, i5 in pairs))
+    plain = tuple(designs.get(None, [])) if umi else ()
+    return IndexPlan(i7_length, i5_length, umi, plain)
+
+
+def _fit(index: str, length: int | None, after: str) -> str:
+    """Cut ``index`` to ``length``, or pad it with the bases read after it."""
+    return index if length is None or not index else (index + after)[:length]
+
+
+# ---------------------------------------------------------------------------
 # SamplesheetManager
 # ---------------------------------------------------------------------------
 
@@ -148,13 +202,10 @@ class SamplesheetManager:
         path = self.settings.samplesheets_raw_dir / f"rsgsheet_{run_hash}.tsv"
         return path if path.exists() else None
 
-    def umi_design(self, raw_tsv: Path) -> UmiDesign | None:
-        """Index layout of the run's UMI kit, or ``None`` when its indices carry no UMI.
-
-        :meth:`fix` refuses samplesheets that mix layouts, so all samples share it.
-        """
-        designs = _index_designs(self._load_raw_tsv(raw_tsv), self._load_indices())
-        return next((design for design in designs if design), None)
+    def index_plan(self, raw_tsv: Path, index_cycles: Sequence[int] = ()) -> IndexPlan:
+        """How :meth:`fix` fits the indices to *index_cycles*, and the run's UMI kit
+        (:meth:`fix` refuses samplesheets mixing UMI kits) with its samples without UMI."""
+        return _index_plan(self._load_raw_tsv(raw_tsv), self._load_indices(), index_cycles)
 
     def fix(
         self,
@@ -170,11 +221,13 @@ class SamplesheetManager:
         once per lane (bcl2fastq then only reads those lanes).
 
         The UMI part of an i7 (its trailing Ns) is never written. With
-        *index_cycles* (cycles of the i7 read, then of the i5 read), indices
-        longer than their read are cut to its length, e.g. 10-nt i5 read in 8 cycles.
+        *index_cycles* (cycles of the i7 read, then of the i5 read), all indices
+        get the same length (see :func:`_index_plan`): e.g. on a 17/8 run mixing
+        NEXTFLEX UDI-UMI (10-nt i7 and i5) and 8-nt indices, i7s are 10 nt (8-nt
+        ones padded with ``AT``) and i5s 8 nt (10-nt ones cut).
 
         Raises :exc:`ValueError` if validation fails (unknown users or indices,
-        duplicate barcode combinations, UMI and non-UMI indices in one run).
+        duplicate barcode combinations, UMI kits of different layouts in one run).
         """
         indices = self._load_indices()
         rows = self._load_raw_tsv(raw_tsv)
@@ -241,15 +294,13 @@ class SamplesheetManager:
                     f"Duplicate barcode pair ({i7}, {i5}) shared by: {', '.join(samples)}"
                 )
 
-        # One read structure per run: a UMI kit can't share it with other indices
-        designs = _index_designs(rows, indices)
-        if len(designs) > 1 and any(designs):
+        # One read structure per run: the UMI must sit at the same cycles for all
+        umi_designs = {d: samples for d, samples in _index_designs(rows, indices).items() if d}
+        if len(umi_designs) > 1:
             errors.append(
-                "UMI and non-UMI indices (or UMI kits with different layouts) cannot be "
-                "demultiplexed together: "
+                "UMI kits with different layouts cannot be demultiplexed together: "
                 + "; ".join(
-                    f"{design or 'no UMI'} ({', '.join(samples)})"
-                    for design, samples in designs.items()
+                    f"{design} ({', '.join(samples)})" for design, samples in umi_designs.items()
                 )
             )
 
@@ -305,8 +356,8 @@ class SamplesheetManager:
         lanes: Sequence[int] = (),
         index_cycles: Sequence[int] = (),
     ) -> None:
-        # No cycle count: no cut (a run without i5 read keeps its index2 as before)
-        i7_cycles, i5_cycles = (*index_cycles, None, None)[:2]
+        # No cycle count: indices left as they are (a run without i5 read keeps its index2)
+        plan = _index_plan(rows, indices, index_cycles)
         buf = StringIO()
         buf.write("[Header]\n")
         buf.write(f"Date,{run_info.run_date}\n")
@@ -322,8 +373,8 @@ class SamplesheetManager:
             for sample_id, barcode_well in rows:
                 project = _project_from_sample(sample_id)
                 i7, i5 = indices.get(barcode_well, ("", ""))
-                i7 = split_umi(i7)[0][:i7_cycles]
-                i5 = i5[:i5_cycles]
+                i7 = _fit(split_umi(i7)[0], plan.i7_length, _AFTER_I7)
+                i5 = _fit(i5, plan.i5_length, _AFTER_I5)
                 buf.write(
                     f"{lane_prefix}{sample_id},{sample_id},,{barcode_well},,{i7},,{i5},{project}\n"
                 )

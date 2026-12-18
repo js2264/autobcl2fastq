@@ -33,6 +33,7 @@ def indices_txt(tmp_path: Path) -> Path:
         A3\tTTAGGC\tTTAGGC
         D501\tTAAGGC\tTATCCT
         D502\tCGTACT\tATAGAG
+        D501D701\tATTACTCG\tAGGCTATA
         UDIUMI0001\tTAACTTGGTCNNNNNNNNN\tGTCGTGAATC
         UDIUMI0002\tATAAGCGGAGNNNNNNNNN\tCTGTTCTACG
         UMI8\tACGTACGTNNNNNNNNN\tTTGGCCAA
@@ -56,4 +57,12 @@ def raw_tsv(tmp_path: Path) -> Path:
     content = "JS1\tA1\nJS2\tA2\n"
     p = tmp_path / "rsgsheet_AATEST123.tsv"
     p.write_text(content)
+    return p
+
+
+@pytest.fixture()
+def mixed_tsv(tmp_path: Path) -> Path:
+    """Raw RSG samplesheet TSV mixing UMI (NEXTFLEX UDI-UMI) and 8-nt plain indices."""
+    p = tmp_path / "rsgsheet_mixed.tsv"
+    p.write_text("JS101\tUDIUMI0001\nAB1\tD501D701\nJS102\tUDIUMI0002\n")
     return p

@@ -27,7 +27,7 @@ from jinja2 import Environment, FileSystemLoader, StrictUndefined
 
 from . import __version__ as PACKAGE_VERSION
 from .config import Settings
-from .samplesheet import SamplesheetManager, UmiDesign
+from .samplesheet import IndexPlan, SamplesheetManager, UmiDesign
 from .state import RunRecord, StateDB
 
 log = logging.getLogger(__name__)
@@ -201,12 +201,13 @@ def read_cycles(run_dir: Path) -> list[tuple[int, bool]]:
 
 @dataclass(frozen=True)
 class UmiLayout:
-    """Where the UMI sits in the i7 read, and the bcl2fastq mask that splits it out."""
+    """Where the UMI of the run's UMI kit sits in the i7 read."""
 
-    bases_mask: str  # e.g. Y50,I10Y7,I8,Y50
     umi_start: int  # first UMI cycle of the i7 read (1-based)
     umi_length: int  # UMI bases read
     design: UmiDesign
+    # Samples whose indices carry no UMI: the "UMI" bcl2fastq reads for them is adapter
+    plain_samples: tuple[str, ...] = ()
 
     @property
     def umi_end(self) -> int:
@@ -218,18 +219,33 @@ class UmiLayout:
         return self.umi_length < self.design.umi_length
 
 
-def umi_layout(reads: Sequence[tuple[int, bool]], design: UmiDesign) -> UmiLayout | None:
-    """bcl2fastq ``--use-bases-mask`` reading the UMI that follows the i7 index.
+def umi_layout(reads: Sequence[tuple[int, bool]], plan: IndexPlan) -> UmiLayout | None:
+    """The UMI that follows the i7 index of the run's UMI kit (``plan.umi``).
 
-    The first index read holds the i7 then the UMI: ``I<i7>Y<umi>``, with any
-    cycle past the UMI ignored (``n``). The second holds the i5, cut to its
-    cycles. bcl2fastq writes the UMI as R2 and read 2 as R3.
-    Returns ``None`` when the i7 read stops before the UMI.
+    Returns ``None`` without UMI kit, or when the i7 read stops before the UMI.
     """
+    design = plan.umi
     index_reads = [cycles for cycles, is_index in reads if is_index]
-    if not index_reads or index_reads[0] <= design.i7_length:
+    if design is None or not index_reads or index_reads[0] <= design.i7_length:
         return None
-    umi_length = min(design.umi_length, index_reads[0] - design.i7_length)
+    return UmiLayout(
+        umi_start=design.i7_length + 1,
+        umi_length=min(design.umi_length, index_reads[0] - design.i7_length),
+        design=design,
+        plain_samples=plan.plain_samples,
+    )
+
+
+def bases_mask(reads: Sequence[tuple[int, bool]], plan: IndexPlan) -> str | None:
+    """bcl2fastq ``--use-bases-mask`` for the run's reads and indices (``plan``).
+
+    Index cycles past the index are ignored (``n``: ``Y50,I8n9,I8,Y50``), except
+    the UMI of a UMI kit, read out of the i7 read (``Y50,I10Y7,I8,Y50``):
+    bcl2fastq then writes the UMI as R2 and read 2 as R3. Indices of other kits
+    in the run may cut the kit's i7 (``I8n2Y7``). ``None`` when every index read
+    cycle is index: bcl2fastq's own mask.
+    """
+    umi = umi_layout(reads, plan)
     mask: list[str] = []
     n_index = 0
     for cycles, is_index in reads:
@@ -237,20 +253,19 @@ def umi_layout(reads: Sequence[tuple[int, bool]], design: UmiDesign) -> UmiLayou
             mask.append(f"Y{cycles}")
             continue
         n_index += 1
-        if n_index == 1:
-            segments = [("I", design.i7_length), ("Y", umi_length)]
-        elif n_index == 2:
-            segments = [("I", min(design.i5_length, cycles))]
+        if n_index == 1 and umi:
+            kit_i7 = umi.design.i7_length
+            i7 = min(plan.i7_length or kit_i7, kit_i7)
+            segments = [("I", i7), ("n", kit_i7 - i7), ("Y", umi.umi_length)]
+        elif n_index <= 2:
+            length = plan.i7_length if n_index == 1 else plan.i5_length
+            segments = [("I", min(length or cycles, cycles))]
         else:
             segments = []
-        segments.append(("n", cycles - sum(length for _, length in segments)))
-        mask.append("".join(f"{kind}{length}" for kind, length in segments if length))
-    return UmiLayout(
-        bases_mask=",".join(mask),
-        umi_start=design.i7_length + 1,
-        umi_length=umi_length,
-        design=design,
-    )
+        segments.append(("n", cycles - sum(n for _, n in segments)))
+        mask.append("".join(f"{kind}{n}" for kind, n in segments if n))
+    default = [f"{'I' if is_index else 'Y'}{cycles}" for cycles, is_index in reads]
+    return None if mask == default else ",".join(mask)
 
 
 # ---------------------------------------------------------------------------
@@ -295,11 +310,12 @@ class DemuxPipeline:
     ) -> str:
         """Full pipeline. Returns the Slurm job ID (or ``"dry-run"``).
 
-        The read structure comes from the run's ``RunInfo.xml``: indices are cut
-        to the cycles of their index read and, when the samplesheet uses a UMI kit
-        (an indices.txt i7 ending in Ns, e.g. ``TAACTTGGTCNNNNNNNNN``), bcl2fastq
-        reads the UMI out of the i7 read and the job appends it to the R1/R2 read
-        names (see :func:`umi_layout`).
+        The read structure comes from the run's ``RunInfo.xml``: indices get one
+        length per index read (cut, or padded with adapter bases) and, when samples
+        use a UMI kit (an indices.txt i7 ending in Ns, e.g. ``TAACTTGGTCNNNNNNNNN``),
+        bcl2fastq reads the UMI out of the i7 read and the job appends it to the
+        R1/R2 read names of those samples (see :func:`umi_layout`). Samples
+        without UMI can share the run.
 
         Parameters
         ----------
@@ -377,12 +393,12 @@ class DemuxPipeline:
 
         # ---- index cycles and UMI (read structure from RunInfo.xml) ----
         reads = read_cycles(run_dir)
-        umi = self._umi_layout(manager.umi_design(raw_samplesheet), reads)
+        index_cycles = [cycles for cycles, is_index in reads if is_index]
+        plan = manager.index_plan(raw_samplesheet, index_cycles)
+        umi = self._umi_layout(plan, reads)
+        mask = bases_mask(reads, plan)
         samplesheet_csv = manager.fix(
-            raw_samplesheet,
-            run_info,
-            lanes=lanes,
-            index_cycles=[cycles for cycles, is_index in reads if is_index],
+            raw_samplesheet, run_info, lanes=lanes, index_cycles=index_cycles
         )
         log.info("Using samplesheet: %s", samplesheet_csv)
 
@@ -397,6 +413,7 @@ class DemuxPipeline:
             split_undetermined_top=split_undetermined_top,
             reads_dir=destination,
             barcode_mismatches=barcode_mismatches,
+            bases_mask=mask,
             umi=umi,
         )
 
@@ -428,17 +445,16 @@ class DemuxPipeline:
     # --------------------------------------------------------------- private
 
     @staticmethod
-    def _umi_layout(
-        design: UmiDesign | None, reads: Sequence[tuple[int, bool]]
-    ) -> UmiLayout | None:
-        """UMI layout for the run's UMI kit (``design``) and read structure, if any."""
+    def _umi_layout(plan: IndexPlan, reads: Sequence[tuple[int, bool]]) -> UmiLayout | None:
+        """UMI layout for the run's UMI kit (``plan.umi``) and read structure, if any."""
+        design = plan.umi
         if design is None:
             return None
         if not reads:
             log.warning("Indices carry a UMI (%s) but RunInfo.xml has no reads.", design)
             return None
         i7_cycles = next((cycles for cycles, is_index in reads if is_index), 0)
-        layout = umi_layout(reads, design)
+        layout = umi_layout(reads, plan)
         if layout is None:
             log.warning(
                 "Indices carry a UMI (%s) but the i7 read stops after %d cycles: no UMI to read.",
@@ -456,12 +472,9 @@ class DemuxPipeline:
                 design.i7_length + design.umi_length,
             )
         else:
-            log.info(
-                "UMI: cycles %d-%d of the i7 read (bases mask %s).",
-                layout.umi_start,
-                layout.umi_end,
-                layout.bases_mask,
-            )
+            log.info("UMI: cycles %d-%d of the i7 read.", layout.umi_start, layout.umi_end)
+        if layout and layout.plain_samples:
+            log.info("Samples without UMI: %s", ", ".join(layout.plain_samples))
         return layout
 
     def _stage_bcl(self, run_info: RunInfo, source: str) -> None:
@@ -528,6 +541,7 @@ class DemuxPipeline:
         split_undetermined_top: int = 0,
         reads_dir: str | None = None,
         barcode_mismatches: str | None = None,
+        bases_mask: str | None = None,
         umi: UmiLayout | None = None,
     ) -> Path:
         """Render the sbatch Jinja2 template; write and return the script path."""
@@ -547,6 +561,7 @@ class DemuxPipeline:
             "time_limit": time_limit,
             "split_undetermined_top": split_undetermined_top,
             "barcode_mismatches": barcode_mismatches,
+            "bases_mask": bases_mask,
             "umi": umi,
             "submitted_at": datetime.now(timezone.utc).isoformat(timespec="seconds"),
         }
