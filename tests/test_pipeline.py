@@ -7,12 +7,20 @@ import json
 import re
 import shutil
 import subprocess
+from collections.abc import Sequence
 from pathlib import Path
 from unittest.mock import patch
 
 import pytest
 
-from autobcl2fastq.pipeline import DemuxPipeline, RunInfo, delivery_dir
+from autobcl2fastq.pipeline import (
+    DemuxPipeline,
+    RunInfo,
+    delivery_dir,
+    read_cycles,
+    umi_layout,
+)
+from autobcl2fastq.samplesheet import UmiDesign
 
 # ---------------------------------------------------------------------------
 # RunInfo
@@ -232,14 +240,14 @@ def _step_code(script: str, step: str) -> str:
 
 
 def _run_step(code: str, working_dir: Path, run_id: str) -> None:
-    prelude = f'log() {{ :; }}; WORKING_DIR="{working_dir}"; RUN_ID="{run_id}"\n'
+    prelude = f'log() {{ :; }}; WORKING_DIR="{working_dir}"; RUN_ID="{run_id}"; THREADS=2\n'
     subprocess.run(["bash", "-euo", "pipefail", "-c", prelude + code], check=True)
 
 
-def _write_fq(path: Path, reads: list[tuple[str, str]], read_nb: int) -> None:
+def _write_fq(path: Path, reads: list[tuple[str, str]], read_nb: int, seq: str = "ACGT") -> None:
     with gzip.open(path, "wt") as fh:
         for name, bc in reads:
-            fh.write(f"@{name} {read_nb}:N:0:{bc}\nACGT\n+\nFFFF\n")
+            fh.write(f"@{name} {read_nb}:N:0:{bc}\n{seq}\n+\n{'F' * len(seq)}\n")
 
 
 def _read_names(path: Path) -> list[str]:
@@ -252,6 +260,7 @@ def test_render_index_reads_kept_local(tmp_settings, tmp_path: Path):
 
     assert "--create-fastq-for-index-reads" in content
     assert "--exclude='*_I[12].fq.gz'" in content
+    assert "--exclude='*_UMI.fq.gz'" in content
     assert "--exclude='/Undetermined/'" in content
     # Remote chmod skips folders collaborators may own
     assert "-user \\$(id -un) -exec chmod" in content
@@ -356,14 +365,25 @@ def test_split_undetermined_step(tmp_settings, tmp_path: Path):
 _NVX_RUN = "261119_LH00922_0273_B25C2Y5LT4_3"
 
 
-def _make_run_folder(root: Path, run_name: str, lanes: list[int], lane_count: int) -> Path:
+def _make_run_folder(
+    root: Path,
+    run_name: str,
+    lanes: list[int],
+    lane_count: int,
+    reads: Sequence[tuple[int, bool]] = (),
+) -> Path:
     run_dir = root / run_name
     for lane in lanes:
         cbcl = run_dir / "Data" / "Intensities" / "BaseCalls" / f"L{lane:03d}" / "C1.1"
         cbcl.mkdir(parents=True)
         (cbcl / f"L{lane:03d}_1.cbcl").write_bytes(b"\0")
+    reads_xml = "".join(
+        f'<Read Number="{nb}" NumCycles="{cycles}" IsIndexedRead="{"Y" if is_index else "N"}"/>'
+        for nb, (cycles, is_index) in enumerate(reads, start=1)
+    )
     (run_dir / "RunInfo.xml").write_text(
-        f'<RunInfo><Run><FlowcellLayout LaneCount="{lane_count}" SurfaceCount="2"/></Run></RunInfo>'
+        f"<RunInfo><Run><Reads>{reads_xml}</Reads>"
+        f'<FlowcellLayout LaneCount="{lane_count}" SurfaceCount="2"/></Run></RunInfo>'
     )
     return run_dir
 
@@ -577,3 +597,224 @@ def test_run_passes_barcode_mismatches(tmp_settings, indices_txt: Path, raw_tsv:
     _local_run(tmp_settings, indices_txt, raw_tsv, archive, barcode_mismatches="2,1")
     script = (tmp_settings.sbatch_archive_dir / "261119_0273_B25C2Y5LT4_3.sh").read_text()
     assert "    --barcode-mismatches 2,1 \\\n" in script
+
+
+# ---------------------------------------------------------------------------
+# UMI after the i7 index (e.g. NEXTFLEX UDI-UMI: 10-nt i7 + 9-nt UMI)
+# ---------------------------------------------------------------------------
+
+_NEXTFLEX = UmiDesign(i7_length=10, i5_length=10, umi_length=9)
+
+
+def _reads(*cycles: int) -> list[tuple[int, bool]]:
+    """``_reads(50, 17, 8, 50)``: read 1, i7 read, i5 read, read 2."""
+    return [(c, 0 < i < len(cycles) - 1) for i, c in enumerate(cycles)]
+
+
+def test_read_cycles(tmp_path: Path):
+    (tmp_path / "RunInfo.xml").write_text(
+        '<RunInfo Version="6"><Run><Reads>'
+        '<Read Number="2" NumCycles="17" IsIndexedRead="Y" IsReverseComplement="N"/>'
+        '<Read Number="1" NumCycles="50" IsIndexedRead="N" IsReverseComplement="N"/>'
+        '<Read Number="4" NumCycles="50" IsIndexedRead="N" IsReverseComplement="N"/>'
+        '<Read Number="3" NumCycles="8" IsIndexedRead="Y" IsReverseComplement="Y"/>'
+        "</Reads></Run></RunInfo>"
+    )
+    assert read_cycles(tmp_path) == _reads(50, 17, 8, 50)
+    assert read_cycles(tmp_path / "missing") == []
+
+
+@pytest.mark.parametrize(
+    ("design", "cycles", "mask", "umi_cycles", "truncated"),
+    [
+        # 10-nt i7 in 17 cycles: 7 of the 9 UMI bases; the 10-nt i5 is cut to 8
+        (_NEXTFLEX, (50, 17, 8, 50), "Y50,I10Y7,I8,Y50", (11, 17), True),
+        (_NEXTFLEX, (50, 19, 10, 50), "Y50,I10Y9,I10,Y50", (11, 19), False),
+        (_NEXTFLEX, (51, 21, 12, 51), "Y51,I10Y9n2,I10n2,Y51", (11, 19), False),
+        # 8-nt i7 + 9-nt UMI in 17 cycles
+        (UmiDesign(8, 8, 9), (50, 17, 8, 50), "Y50,I8Y9,I8,Y50", (9, 17), False),
+    ],
+)
+def test_umi_layout(design, cycles, mask, umi_cycles, truncated):
+    layout = umi_layout(_reads(*cycles), design)
+    assert layout.bases_mask == mask
+    assert (layout.umi_start, layout.umi_end) == umi_cycles
+    assert layout.truncated is truncated
+
+
+def test_umi_layout_without_umi_cycles():
+    assert umi_layout(_reads(50, 10, 10, 50), _NEXTFLEX) is None
+    assert umi_layout(_reads(50, 8, 8, 50), _NEXTFLEX) is None
+    assert umi_layout([(50, False)], _NEXTFLEX) is None
+
+
+_UMI_RUN = "261210_VH00537_0301_AAHTEST5M5"
+
+
+def _umi_run(tmp_settings, indices_txt: Path, tsv: Path, tmp_path: Path, cycles) -> tuple[str, str]:
+    """Dry-run an extracted run folder with these cycles; return (samplesheet, script)."""
+    run_dir = _make_run_folder(tmp_path / "src", _UMI_RUN, [1], 1, _reads(*cycles))
+    tmp_settings.resources_dir = indices_txt.parent
+    tmp_settings.users_conf_file = None
+    DemuxPipeline(tmp_settings).run(str(run_dir), samplesheet_path=tsv, dry_run=True)
+    run_id = "261210_0301_AAHTEST5M5"
+    return (
+        (tmp_settings.samplesheets_dir / f"SampleSheet_{run_id}.csv").read_text(),
+        (tmp_settings.sbatch_archive_dir / f"{run_id}.sh").read_text(),
+    )
+
+
+def test_run_umi_17_8(tmp_settings, indices_txt: Path, umi_tsv: Path, tmp_path, caplog):
+    """50/17/8/50 with a 10-nt i7 + 9-nt UMI kit: I10Y7, and warnings about the cut UMI."""
+    with caplog.at_level("WARNING"):
+        samplesheet, script = _umi_run(
+            tmp_settings, indices_txt, umi_tsv, tmp_path, (50, 17, 8, 50)
+        )
+    assert samplesheet.endswith(
+        "JS101,JS101,,UDIUMI0001,,TAACTTGGTC,,GTCGTGAA,JS\n"
+        "JS102,JS102,,UDIUMI0002,,ATAAGCGGAG,,CTGTTCTA,JS\n"
+    )
+    bcl2fastq = _step_code(script, "1")
+    assert (
+        "--create-fastq-for-index-reads \\\n"
+        "    --use-bases-mask Y50,I10Y7,I8,Y50 \\\n"
+        "    --mask-short-adapter-reads 0 \\\n"
+    ) in bcl2fastq
+    assert "only 7 of the 9 UMI bases. Sequence 19 i7 cycles" in caplog.text
+    assert "UMIs: 7 nt (i7 read cycles 11-17)" in script
+    assert "WARNING: the adapters carry a 9-nt UMI but the i7 read only covers 7" in script
+    assert "add_umi" in _step_code(script, "2b")
+
+
+def test_run_umi_19_10(tmp_settings, indices_txt: Path, umi_tsv: Path, tmp_path):
+    samplesheet, script = _umi_run(tmp_settings, indices_txt, umi_tsv, tmp_path, (50, 19, 10, 50))
+    assert "JS101,JS101,,UDIUMI0001,,TAACTTGGTC,,GTCGTGAATC,JS\n" in samplesheet
+    assert "    --use-bases-mask Y50,I10Y9,I10,Y50 \\\n" in script
+    assert "UMIs: 9 nt (i7 read cycles 11-19)" in script
+    assert "only covers" not in script
+
+
+def test_run_umi_kit_without_umi_cycles(tmp_settings, indices_txt, umi_tsv, tmp_path, caplog):
+    with caplog.at_level("WARNING"):
+        samplesheet, script = _umi_run(
+            tmp_settings, indices_txt, umi_tsv, tmp_path, (50, 10, 10, 50)
+        )
+    assert "the i7 read stops after 10 cycles: no UMI to read" in caplog.text
+    assert "JS101,JS101,,UDIUMI0001,,TAACTTGGTC,,GTCGTGAATC,JS\n" in samplesheet
+    assert "--use-bases-mask" not in script
+    assert "add_umi" not in script
+
+
+def test_run_without_umi_kit(tmp_settings, indices_txt: Path, raw_tsv: Path, tmp_path):
+    """Plain indices on a 50/17/8/50 run: bcl2fastq masks the extra cycles itself."""
+    samplesheet, script = _umi_run(tmp_settings, indices_txt, raw_tsv, tmp_path, (50, 17, 8, 50))
+    assert "JS1,JS1,,A1,,ATCACG,,ATCACG,JS\n" in samplesheet
+    for umi_only in ("--use-bases-mask", "--mask-short-adapter-reads", "add_umi", "_UMI.fq.gz/"):
+        assert umi_only not in script
+
+
+_LAYOUT_17_8 = umi_layout(_reads(50, 17, 8, 50), _NEXTFLEX)
+
+
+@pytest.mark.skipif(not shutil.which("bash"), reason="requires bash")
+def test_rename_step_umi(tmp_settings, tmp_path: Path):
+    """bcl2fastq writes the UMI as R2 and read 2 as R3."""
+    content = _render_script(tmp_settings, tmp_path, umi=_LAYOUT_17_8)
+    run_dir = Path(tmp_settings.working_dir) / "fastq" / "230516_116_AATEST123"
+    (run_dir / "JS").mkdir(parents=True)
+    for read in ("R1", "R2", "R3", "I1", "I2"):
+        (run_dir / "JS" / f"JS101_S1_{read}_001.fastq.gz").touch()
+        (run_dir / f"Undetermined_S0_{read}_001.fastq.gz").touch()
+    (run_dir / "JS" / "JS205_S105_R3_001.fastq.gz").touch()
+
+    _run_step(_step_code(content, "2"), Path(tmp_settings.working_dir), "230516_116_AATEST123")
+
+    found = sorted(str(p.relative_to(run_dir)) for p in run_dir.rglob("*.fq.gz"))
+    assert found == [
+        "JS/JS101_nxq_I1.fq.gz",
+        "JS/JS101_nxq_I2.fq.gz",
+        "JS/JS101_nxq_R1.fq.gz",
+        "JS/JS101_nxq_R2.fq.gz",
+        "JS/JS101_nxq_UMI.fq.gz",
+        "JS/JS205_nxq_R2.fq.gz",
+        "Undetermined_nxq_I1.fq.gz",
+        "Undetermined_nxq_I2.fq.gz",
+        "Undetermined_nxq_R1.fq.gz",
+        "Undetermined_nxq_R2.fq.gz",
+        "Undetermined_nxq_UMI.fq.gz",
+    ]
+    # Each file came from the right bcl2fastq read
+    assert not list(run_dir.rglob("*.fastq.gz"))
+
+
+@pytest.mark.skipif(not shutil.which("bash"), reason="requires bash")
+def test_rename_step_more_than_99_samples(tmp_settings, tmp_path: Path):
+    content = _render_script(tmp_settings, tmp_path)
+    run_dir = Path(tmp_settings.working_dir) / "fastq" / "230516_116_AATEST123"
+    (run_dir / "SB").mkdir(parents=True)
+    (run_dir / "SB" / "SB120_S100_R1_001.fastq.gz").touch()
+    (run_dir / "SB" / "SB121_S7_I2_001.fastq.gz").touch()
+
+    _run_step(_step_code(content, "2"), Path(tmp_settings.working_dir), "230516_116_AATEST123")
+
+    found = sorted(p.name for p in run_dir.rglob("*.fq.gz"))
+    assert found == ["SB120_nxq_R1.fq.gz", "SB121_nxq_I2.fq.gz"]
+
+
+def _write_records(path: Path, records: list[tuple[str, int, str]]) -> None:
+    """Write (read name, read number, sequence) records, bcl2fastq style."""
+    with gzip.open(path, "wt") as fh:
+        for name, read_nb, seq in records:
+            fh.write(f"@{name} {read_nb}:N:0:TAACTTGGTC+GTCGTGAA\n{seq}\n+\n{'F' * len(seq)}\n")
+
+
+_READ_NAMES = ["VH00537:301:AAHTEST5M5:1:1101:10:20", "VH00537:301:AAHTEST5M5:1:1101:30:40"]
+_UMIS = ["GATTACA", "CCCGGGA"]
+
+
+def _write_umi_sample(prefix: Path, umi_names: list[str] = _READ_NAMES) -> None:
+    """The R1/UMI/R2 files of one sample after the rename step (R2 was bcl2fastq's R3)."""
+    _write_records(Path(f"{prefix}_R1.fq.gz"), [(n, 1, "ACGTACGT") for n in _READ_NAMES])
+    _write_records(
+        Path(f"{prefix}_UMI.fq.gz"), [(n, 2, u) for n, u in zip(umi_names, _UMIS, strict=True)]
+    )
+    _write_records(Path(f"{prefix}_R2.fq.gz"), [(n, 3, "TTTTCCCC") for n in _READ_NAMES])
+
+
+@pytest.mark.skipif(not shutil.which("bash"), reason="requires bash")
+def test_add_umi_step(tmp_settings, tmp_path: Path):
+    content = _render_script(tmp_settings, tmp_path, umi=_LAYOUT_17_8)
+    run_id = "230516_116_AATEST123"
+    run_dir = Path(tmp_settings.working_dir) / "fastq" / run_id
+    (run_dir / "JS").mkdir(parents=True)
+    prefixes = [run_dir / "JS" / "JS101_nxq", run_dir / "Undetermined_nxq"]
+    for prefix in prefixes:
+        _write_umi_sample(prefix)
+    umi_before = Path(f"{prefixes[0]}_UMI.fq.gz").read_bytes()
+
+    _run_step(_step_code(content, "2b"), Path(tmp_settings.working_dir), run_id)
+
+    for prefix in prefixes:
+        for nb, seq in ((1, "ACGTACGT"), (2, "TTTTCCCC")):
+            with gzip.open(f"{prefix}_R{nb}.fq.gz", "rt") as fh:
+                assert fh.read() == "".join(
+                    f"@{name}_{umi} {nb}:N:0:TAACTTGGTC+GTCGTGAA\n{seq}\n+\nFFFFFFFF\n"
+                    for name, umi in zip(_READ_NAMES, _UMIS, strict=True)
+                )
+    assert Path(f"{prefixes[0]}_UMI.fq.gz").read_bytes() == umi_before
+    assert not list(run_dir.rglob("*.tmp"))
+
+
+@pytest.mark.skipif(not shutil.which("bash"), reason="requires bash")
+def test_add_umi_step_checks_read_names(tmp_settings, tmp_path: Path):
+    """UMI and read files out of step fail the job, leaving the reads untouched."""
+    content = _render_script(tmp_settings, tmp_path, umi=_LAYOUT_17_8)
+    run_id = "230516_116_AATEST123"
+    run_dir = Path(tmp_settings.working_dir) / "fastq" / run_id
+    run_dir.mkdir(parents=True)
+    _write_umi_sample(run_dir / "JS101_nxq", umi_names=_READ_NAMES[::-1])
+    r1_before = (run_dir / "JS101_nxq_R1.fq.gz").read_bytes()
+
+    with pytest.raises(subprocess.CalledProcessError):
+        _run_step(_step_code(content, "2b"), Path(tmp_settings.working_dir), run_id)
+    assert (run_dir / "JS101_nxq_R1.fq.gz").read_bytes() == r1_before

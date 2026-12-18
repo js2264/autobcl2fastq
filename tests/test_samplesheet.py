@@ -7,7 +7,12 @@ from pathlib import Path
 import pytest
 
 from autobcl2fastq.pipeline import RunInfo
-from autobcl2fastq.samplesheet import SamplesheetManager, _project_from_sample
+from autobcl2fastq.samplesheet import (
+    SamplesheetManager,
+    UmiDesign,
+    _project_from_sample,
+    split_umi,
+)
 
 # ---------------------------------------------------------------------------
 # Helpers
@@ -164,3 +169,80 @@ def test_fix_writes_lane_column(tmp_settings, indices_txt: Path, raw_tsv: Path):
         ["5", "JS1"],
         ["5", "JS2"],
     ]
+
+
+# ---------------------------------------------------------------------------
+# UMI kits (UMI after the i7 index, written as trailing Ns in indices.txt)
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    ("i7", "expected"),
+    [
+        ("TAACTTGGTCNNNNNNNNN", ("TAACTTGGTC", 9)),
+        ("ACGTACGTNNNNNNNNN", ("ACGTACGT", 9)),
+        ("ATTACTCG", ("ATTACTCG", 0)),
+        ("", ("", 0)),
+    ],
+)
+def test_split_umi(i7: str, expected: tuple[str, int]):
+    assert split_umi(i7) == expected
+
+
+def _data_rows(csv_path: Path) -> list[list[str]]:
+    return [line.split(",") for line in csv_path.read_text().split("[Data]\n")[1].splitlines()[1:]]
+
+
+def test_fix_umi_indices_without_cycles(tmp_settings, indices_txt: Path, umi_tsv: Path):
+    """The UMI is never written: only the 10-nt i7 index goes to the samplesheet."""
+    manager = _make_manager(tmp_settings, indices_txt)
+    tmp_settings.users_conf_file = None
+    rows = _data_rows(manager.fix(umi_tsv, _run_info()))
+    assert [(r[0], r[5], r[7]) for r in rows] == [
+        ("JS101", "TAACTTGGTC", "GTCGTGAATC"),
+        ("JS102", "ATAAGCGGAG", "CTGTTCTACG"),
+    ]
+
+
+def test_fix_cuts_indices_to_index_cycles(tmp_settings, indices_txt: Path, umi_tsv: Path):
+    """50/17/8/50: the 10-nt i7 fits in 17 cycles, the 10-nt i5 is read in 8."""
+    manager = _make_manager(tmp_settings, indices_txt)
+    tmp_settings.users_conf_file = None
+    rows = _data_rows(manager.fix(umi_tsv, _run_info(), index_cycles=[17, 8]))
+    assert [(r[5], r[7]) for r in rows] == [("TAACTTGGTC", "GTCGTGAA"), ("ATAAGCGGAG", "CTGTTCTA")]
+    # An i7 read shorter than the index cuts it too
+    rows = _data_rows(manager.fix(umi_tsv, _run_info(), index_cycles=[8, 8]))
+    assert [(r[5], r[7]) for r in rows] == [("TAACTTGG", "GTCGTGAA"), ("ATAAGCGG", "CTGTTCTA")]
+
+
+def test_fix_index_cycles_keep_shorter_indices(tmp_settings, indices_txt: Path, raw_tsv: Path):
+    """Indices already shorter than their reads are left as they are (6-nt in 8 cycles)."""
+    manager = _make_manager(tmp_settings, indices_txt)
+    tmp_settings.users_conf_file = None
+    before = manager.fix(raw_tsv, _run_info()).read_text()
+    assert manager.fix(raw_tsv, _run_info(), index_cycles=[8, 8]).read_text() == before
+    # A run without i5 read keeps its index2
+    assert manager.fix(raw_tsv, _run_info(), index_cycles=[8]).read_text() == before
+
+
+def test_umi_design(tmp_settings, indices_txt: Path, umi_tsv: Path, raw_tsv: Path):
+    manager = _make_manager(tmp_settings, indices_txt)
+    assert manager.umi_design(umi_tsv) == UmiDesign(i7_length=10, i5_length=10, umi_length=9)
+    assert manager.umi_design(raw_tsv) is None
+
+
+@pytest.mark.parametrize("other_well", ["A1", "UMI8"])
+def test_validate_rows_rejects_mixed_layouts(tmp_settings, indices_txt: Path, other_well: str):
+    """UMI indices can't share a run with plain indices, nor with a UMI kit of another layout."""
+    manager = _make_manager(tmp_settings, indices_txt)
+    rows = [("JS101", "UDIUMI0001"), ("JS102", "UDIUMI0002"), ("JS1", other_well)]
+    errors = manager.validate_rows(rows, manager._load_indices(), "AATEST123")
+    assert len(errors) == 1
+    assert "cannot be demultiplexed together" in errors[0]
+    assert "i7 10 nt + 9-nt UMI, i5 10 nt (JS101, JS102)" in errors[0]
+
+
+def test_validate_rows_accepts_one_umi_kit(tmp_settings, indices_txt: Path, umi_tsv: Path):
+    manager = _make_manager(tmp_settings, indices_txt)
+    rows = manager._load_raw_tsv(umi_tsv)
+    assert manager.validate_rows(rows, manager._load_indices(), "AATEST123") == []

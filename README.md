@@ -52,3 +52,27 @@ the dependencies listed in `environment.yml`.
 ```shell
 micromamba env create -f environment.yml
 ```
+
+## UMI runs (e.g. NEXTFLEX UDI-UMI)
+
+Runs whose libraries carry a UMI after the i7 index (e.g. a `50/17/8/50` or
+`50/19/10/50` run with NEXTFLEX UDI-UMI adapters) are detected and handled
+automatically:
+
+- In `indices.txt`, a UMI kit's i7 is written as in the vendor's table: index,
+  then one `N` per UMI base (`UDIUMI0001  TAACTTGGTCNNNNNNNNN  GTCGTGAATC`).
+  Use these IDs (`UDIUMI0001`–`UDIUMI0096`) as `barcode_well` in the RSG sheet.
+- The cycles of each read come from the run's `RunInfo.xml`. The index read
+  cycles after the i7 index are the UMI. bcl2fastq gets the matching
+  `--use-bases-mask` (e.g. `Y50,I10Y7,I8,Y50`), and indices longer than their
+  read are cut to its length (a 10-nt i5 read in 8 cycles).
+- Every sample gets `*_R1.fq.gz` and `*_R2.fq.gz` with the UMI appended to the
+  read names, as `umi_tools extract` would write it:
+  `@<read>_<UMI> <comment>`. Use `umi_tools dedup --paired` directly on
+  the aligned BAM.
+- `*_UMI.fq.gz` (the UMI reads) stay local with the index reads `*_I{1,2}.fq.gz`.
+- UMI and non-UMI indices cannot share a run: the samplesheet is rejected.
+
+With a 10-nt i7, a 17-cycle i7 read only covers 7 of the 9 UMI bases: the job
+still runs, and the logs and completion email say so. 19 i7 cycles read the
+whole UMI.

@@ -20,6 +20,10 @@ set -euo pipefail
 #   run_hash          = {{ run.run_hash }}
 #   autobcl2fastq     = {{ autobcl2fastq_version }}
 #   submitted_at      = {{ submitted_at }}
+{%- if umi %}
+#   umi               = i7 read cycles {{ umi.umi_start }}-{{ umi.umi_end }} ({{ umi.design }})
+#   use_bases_mask    = {{ umi.bases_mask }}
+{%- endif %}
 # ===================================================================
 
 RUN="{{ run.run_name }}"
@@ -67,6 +71,10 @@ bcl2fastq \
     -o "${WORKING_DIR}/fastq/${RUN_ID}/" \
     --sample-sheet "${SAMPLESHEET}" \
     --create-fastq-for-index-reads \
+{%- if umi %}
+    --use-bases-mask {{ umi.bases_mask }} \
+    --mask-short-adapter-reads 0 \
+{%- endif %}
 {%- if barcode_mismatches %}
     --barcode-mismatches {{ barcode_mismatches }} \
 {%- endif %}
@@ -78,14 +86,55 @@ cp "${SAMPLESHEET}" "${WORKING_DIR}/fastq/${RUN_ID}/$(basename "${SAMPLESHEET}")
 # -------------------------------------------------------------------
 # 2. Rename FASTQ files to {{ sequencer }} convention (*_{{ sequencer }}_{R,I}{1,2}.fq.gz)
 #    Index reads (I1/I2) are kept local: not QCed, not synced.
+{%- if umi %}
+#    The UMI read, R2 for bcl2fastq, becomes *_{{ sequencer }}_UMI.fq.gz and read 2 (R3), R2.
+{%- endif %}
 # -------------------------------------------------------------------
 log "Fixing fastq names ({{ sequencer }})"
 while IFS= read -r -d '' FILE; do
     newfile=$(echo "${FILE}" \
         | sed -e 's,_001\.fastq\.gz,.fq.gz,' \
-              -e 's/_S[0-9]\{1,2\}_\([RI][12]\)/_{{ sequencer }}_\1/')
+{%- if umi %}
+              -e 's/_S[0-9]\{1,\}_R2\.fq\.gz$/_{{ sequencer }}_UMI.fq.gz/' \
+              -e 's/_S[0-9]\{1,\}_R3\.fq\.gz$/_{{ sequencer }}_R2.fq.gz/' \
+{%- endif %}
+              -e 's/_S[0-9]\{1,\}_\([RI][12]\)/_{{ sequencer }}_\1/')
     [[ "${FILE}" != "${newfile}" ]] && mv "${FILE}" "${newfile}"
 done < <(find "${WORKING_DIR}/fastq/${RUN_ID}/" -iname "*.fastq.gz" -print0)
+{%- if umi %}
+
+# -------------------------------------------------------------------
+# 2b. Append the UMI (i7 read cycles {{ umi.umi_start }}-{{ umi.umi_end }}) to the R1 and R2 read names,
+#     as umi_tools extract does: @<read>_<UMI> <comment>. Both mates get it, so
+#     that aligners still pair them. *_UMI.fq.gz stay local, like the index reads.
+# -------------------------------------------------------------------
+log "Appending the {{ umi.umi_length }}-nt UMIs to the R1/R2 read names"
+add_umi() {
+    set -euo pipefail
+    local reads="$1" umi="${1%_R[12].fq.gz}_UMI.fq.gz" nb="${1: -7:1}"
+    paste <(gzip -dc "${reads}" | paste - - - -) <(gzip -dc "${umi}" | paste - - - -) \
+        | awk -F '\t' -v nb="${nb}" -v file="${reads}" '{
+            n = index($1, " "); id = n ? substr($1, 1, n - 1) : $1
+            comment = n ? substr($1, n) : ""
+            m = index($5, " "); umi_id = m ? substr($5, 1, m - 1) : $5
+            if (id == "" || id != umi_id) {
+                printf "%s: read %s does not match UMI read %s\n", file, id, umi_id > "/dev/stderr"
+                exit 1
+            }
+            sub(/^ [0-9]+:/, " " nb ":", comment)  # read 2 was read 3 for bcl2fastq
+            printf "%s_%s%s\n%s\n%s\n%s\n", id, $6, comment, $2, $3, $4
+        }' \
+        | gzip -c -4 > "${reads}.tmp"
+    mv "${reads}.tmp" "${reads}"
+}
+export -f add_umi
+# One job per R1/R2 file, ${THREADS} at a time
+find "${WORKING_DIR}/fastq/${RUN_ID}/" -name "*_UMI.fq.gz" -print0 \
+    | while IFS= read -r -d '' UMI; do
+        printf '%s\0' "${UMI%_UMI.fq.gz}_R1.fq.gz" "${UMI%_UMI.fq.gz}_R2.fq.gz"
+    done \
+    | xargs -0 -r -n 1 -P "${THREADS}" bash -c 'add_umi "$1"' _
+{%- endif %}
 
 # -------------------------------------------------------------------
 # 3. Run FastQC (R1 reads only)
@@ -170,11 +219,13 @@ for PID in "${SPLIT_PIDS[@]}"; do wait "${PID}"; done
 
 # -------------------------------------------------------------------
 # 6. Sync FASTQ reads to sftpcampus
-#    Index reads (*_I{1,2}.fq.gz) and the split Undetermined/ folder stay local.
+#    Index reads (*_I{1,2}.fq.gz), UMI reads (*_UMI.fq.gz, in the read names already)
+#    and the split Undetermined/ folder stay local.
 # -------------------------------------------------------------------
 log "Exporting FASTQ reads to ${SSH_HOSTNAME}:${DESTINATION}/run_${RUN_ID}/"
 rsync --verbose --recursive \
     --exclude='*_I[12].fq.gz' \
+    --exclude='*_UMI.fq.gz' \
     --exclude='/Undetermined/' \
     "${WORKING_DIR}/fastq/${RUN_ID}/" \
     "${SSH_HOSTNAME}:${DESTINATION}/run_${RUN_ID}/" 1>&2
@@ -209,6 +260,13 @@ log "Sending completion notification to ${EMAIL}"
     echo ""
     echo "Files stored at: ${SSH_HOSTNAME}:${DESTINATION}/run_${RUN_ID}/"
     echo "Slurm job: ${SLURM_JOB_ID:-unknown}"
+{%- if umi %}
+    echo ""
+    echo "UMIs: {{ umi.umi_length }} nt (i7 read cycles {{ umi.umi_start }}-{{ umi.umi_end }}), appended to the R1/R2 read names: @<read>_<UMI>."
+{%- if umi.truncated %}
+    echo "WARNING: the adapters carry a {{ umi.design.umi_length }}-nt UMI but the i7 read only covers {{ umi.umi_length }} of its bases ({{ umi.design.i7_length + umi.design.umi_length }} i7 cycles read it whole)."
+{%- endif %}
+{%- endif %}
 } | mailx \
     -s "[CLUSTER INFO] Finished processing run ${RUN_ID} with autobcl2fastq" \
     -a "${SAMPLESHEET}" \

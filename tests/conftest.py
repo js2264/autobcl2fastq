@@ -33,9 +33,20 @@ def indices_txt(tmp_path: Path) -> Path:
         A3\tTTAGGC\tTTAGGC
         D501\tTAAGGC\tTATCCT
         D502\tCGTACT\tATAGAG
+        UDIUMI0001\tTAACTTGGTCNNNNNNNNN\tGTCGTGAATC
+        UDIUMI0002\tATAAGCGGAGNNNNNNNNN\tCTGTTCTACG
+        UMI8\tACGTACGTNNNNNNNNN\tTTGGCCAA
     """)
     p = tmp_path / "indices.txt"
     p.write_text(content)
+    return p
+
+
+@pytest.fixture()
+def umi_tsv(tmp_path: Path) -> Path:
+    """Raw RSG samplesheet TSV using NEXTFLEX UDI-UMI indices (10-nt i7 + 9-nt UMI)."""
+    p = tmp_path / "rsgsheet_umi.tsv"
+    p.write_text("JS101\tUDIUMI0001\nJS102\tUDIUMI0002\n")
     return p
 
 
