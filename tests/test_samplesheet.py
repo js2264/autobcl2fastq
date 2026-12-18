@@ -7,7 +7,13 @@ from pathlib import Path
 import pytest
 
 from autobcl2fastq.pipeline import RunInfo
-from autobcl2fastq.samplesheet import SamplesheetManager, _project_from_sample
+from autobcl2fastq.samplesheet import (
+    IndexPlan,
+    SamplesheetManager,
+    UmiDesign,
+    _project_from_sample,
+    split_umi,
+)
 
 # ---------------------------------------------------------------------------
 # Helpers
@@ -164,3 +170,112 @@ def test_fix_writes_lane_column(tmp_settings, indices_txt: Path, raw_tsv: Path):
         ["5", "JS1"],
         ["5", "JS2"],
     ]
+
+
+# ---------------------------------------------------------------------------
+# UMI kits (UMI after the i7 index, written as trailing Ns in indices.txt)
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    ("i7", "expected"),
+    [
+        ("TAACTTGGTCNNNNNNNNN", ("TAACTTGGTC", 9)),
+        ("ACGTACGTNNNNNNNNN", ("ACGTACGT", 9)),
+        ("ATTACTCG", ("ATTACTCG", 0)),
+        ("", ("", 0)),
+    ],
+)
+def test_split_umi(i7: str, expected: tuple[str, int]):
+    assert split_umi(i7) == expected
+
+
+def _data_rows(csv_path: Path) -> list[list[str]]:
+    return [line.split(",") for line in csv_path.read_text().split("[Data]\n")[1].splitlines()[1:]]
+
+
+def test_fix_umi_indices_without_cycles(tmp_settings, indices_txt: Path, umi_tsv: Path):
+    """The UMI is never written: only the 10-nt i7 index goes to the samplesheet."""
+    manager = _make_manager(tmp_settings, indices_txt)
+    tmp_settings.users_conf_file = None
+    rows = _data_rows(manager.fix(umi_tsv, _run_info()))
+    assert [(r[0], r[5], r[7]) for r in rows] == [
+        ("JS101", "TAACTTGGTC", "GTCGTGAATC"),
+        ("JS102", "ATAAGCGGAG", "CTGTTCTACG"),
+    ]
+
+
+def test_fix_cuts_indices_to_index_cycles(tmp_settings, indices_txt: Path, umi_tsv: Path):
+    """50/17/8/50: the 10-nt i7 fits in 17 cycles, the 10-nt i5 is read in 8."""
+    manager = _make_manager(tmp_settings, indices_txt)
+    tmp_settings.users_conf_file = None
+    rows = _data_rows(manager.fix(umi_tsv, _run_info(), index_cycles=[17, 8]))
+    assert [(r[5], r[7]) for r in rows] == [("TAACTTGGTC", "GTCGTGAA"), ("ATAAGCGGAG", "CTGTTCTA")]
+    # An i7 read shorter than the index cuts it too
+    rows = _data_rows(manager.fix(umi_tsv, _run_info(), index_cycles=[8, 8]))
+    assert [(r[5], r[7]) for r in rows] == [("TAACTTGG", "GTCGTGAA"), ("ATAAGCGG", "CTGTTCTA")]
+
+
+def test_fix_index_cycles_keep_shorter_indices(tmp_settings, indices_txt: Path, raw_tsv: Path):
+    """Indices already shorter than their reads are left as they are (6-nt in 8 cycles)."""
+    manager = _make_manager(tmp_settings, indices_txt)
+    tmp_settings.users_conf_file = None
+    before = manager.fix(raw_tsv, _run_info()).read_text()
+    assert manager.fix(raw_tsv, _run_info(), index_cycles=[8, 8]).read_text() == before
+    # A run without i5 read keeps its index2
+    assert manager.fix(raw_tsv, _run_info(), index_cycles=[8]).read_text() == before
+
+
+_NEXTFLEX = UmiDesign(i7_length=10, i5_length=10, umi_length=9)
+
+
+def test_index_plan(tmp_settings, indices_txt: Path, umi_tsv, mixed_tsv, raw_tsv):
+    manager = _make_manager(tmp_settings, indices_txt)
+    assert manager.index_plan(umi_tsv, [17, 8]) == IndexPlan(10, 8, _NEXTFLEX)
+    assert manager.index_plan(umi_tsv, [19, 10]) == IndexPlan(10, 10, _NEXTFLEX)
+    assert manager.index_plan(umi_tsv) == IndexPlan(None, None, _NEXTFLEX)
+    # Samples without UMI listed; their 8-nt i7 padded to the kit's 10 nt
+    assert manager.index_plan(mixed_tsv, [17, 8]) == IndexPlan(10, 8, _NEXTFLEX, ("AB1",))
+    assert manager.index_plan(raw_tsv, [17, 8]) == IndexPlan(6, 6)
+
+
+def test_fix_mixed_umi_and_plain_indices(tmp_settings, indices_txt: Path, mixed_tsv: Path):
+    """17/8: 8-nt i7 padded with the P7 bases read after it (AT), 10-nt i5 cut to 8."""
+    manager = _make_manager(tmp_settings, indices_txt)
+    tmp_settings.users_conf_file = None
+    rows = _data_rows(manager.fix(mixed_tsv, _run_info(), index_cycles=[17, 8]))
+    assert [(r[0], r[5], r[7]) for r in rows] == [
+        ("JS101", "TAACTTGGTC", "GTCGTGAA"),
+        ("AB1", "ATTACTCGAT", "AGGCTATA"),
+        ("JS102", "ATAAGCGGAG", "CTGTTCTA"),
+    ]
+    # 19/10: the 8-nt i5 is padded too, with the P5 bases read after it (GT)
+    rows = _data_rows(manager.fix(mixed_tsv, _run_info(), index_cycles=[19, 10]))
+    assert [(r[5], r[7]) for r in rows] == [
+        ("TAACTTGGTC", "GTCGTGAATC"),
+        ("ATTACTCGAT", "AGGCTATAGT"),
+        ("ATAAGCGGAG", "CTGTTCTACG"),
+    ]
+
+
+def test_validate_rows_accepts_umi_and_plain_indices(tmp_settings, indices_txt, mixed_tsv):
+    manager = _make_manager(tmp_settings, indices_txt)
+    rows = manager._load_raw_tsv(mixed_tsv)
+    assert manager.validate_rows(rows, manager._load_indices(), "AATEST123") == []
+
+
+def test_validate_rows_rejects_two_umi_kits(tmp_settings, indices_txt: Path):
+    """The UMI must sit at the same cycles for all UMI samples."""
+    manager = _make_manager(tmp_settings, indices_txt)
+    rows = [("JS101", "UDIUMI0001"), ("JS102", "UDIUMI0002"), ("JS1", "UMI8")]
+    errors = manager.validate_rows(rows, manager._load_indices(), "AATEST123")
+    assert errors == [
+        "UMI kits with different layouts cannot be demultiplexed together: "
+        "i7 10 nt + 9-nt UMI, i5 10 nt (JS101, JS102); i7 8 nt + 9-nt UMI, i5 8 nt (JS1)"
+    ]
+
+
+def test_validate_rows_accepts_one_umi_kit(tmp_settings, indices_txt: Path, umi_tsv: Path):
+    manager = _make_manager(tmp_settings, indices_txt)
+    rows = manager._load_raw_tsv(umi_tsv)
+    assert manager.validate_rows(rows, manager._load_indices(), "AATEST123") == []

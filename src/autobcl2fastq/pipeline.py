@@ -4,7 +4,8 @@
   1. Parse the Biomics URL or local archive → :class:`RunInfo`
   2. Fetch + fix the RSG samplesheet
   3. Download (URL) or extract (local archive) the raw BCL data
-  4. Add a Lane column if the run folder only holds part of the flowcell
+  4. Add a Lane column if the run folder only holds part of the flowcell, fit the
+     indices to the index cycles and, for a UMI kit, read the UMI out of the i7 read
   5. Render the Jinja2 sbatch template
   6. Submit the rendered script via :class:`~rsgutils.slurm.SbatchClient`
   7. Persist the run to the SQLite state DB
@@ -26,7 +27,7 @@ from jinja2 import Environment, FileSystemLoader, StrictUndefined
 
 from . import __version__ as PACKAGE_VERSION
 from .config import Settings
-from .samplesheet import SamplesheetManager
+from .samplesheet import IndexPlan, SamplesheetManager, UmiDesign
 from .state import RunRecord, StateDB
 
 log = logging.getLogger(__name__)
@@ -181,6 +182,92 @@ def detect_lanes(run_dir: Path) -> tuple[list[int], int | None]:
     return present, lane_count
 
 
+def read_cycles(run_dir: Path) -> list[tuple[int, bool]]:
+    """Return (cycles, is an index read) for each read of the run, from ``RunInfo.xml``.
+
+    A 50/17/8/50 run gives ``[(50, False), (17, True), (8, True), (50, False)]``;
+    the list is empty when ``RunInfo.xml`` cannot be read.
+    """
+    try:
+        run_info = ET.parse(run_dir / "RunInfo.xml")
+        reads = sorted(
+            (int(r.attrib["Number"]), int(r.attrib["NumCycles"]), r.get("IsIndexedRead") == "Y")
+            for r in run_info.iterfind(".//Reads/Read")
+        )
+    except (OSError, ET.ParseError, KeyError, ValueError):
+        return []
+    return [(cycles, is_index) for _, cycles, is_index in reads]
+
+
+@dataclass(frozen=True)
+class UmiLayout:
+    """Where the UMI of the run's UMI kit sits in the i7 read."""
+
+    umi_start: int  # first UMI cycle of the i7 read (1-based)
+    umi_length: int  # UMI bases read
+    design: UmiDesign
+    # Samples whose indices carry no UMI: the "UMI" bcl2fastq reads for them is adapter
+    plain_samples: tuple[str, ...] = ()
+
+    @property
+    def umi_end(self) -> int:
+        return self.umi_start + self.umi_length - 1
+
+    @property
+    def truncated(self) -> bool:
+        """The i7 read stops before the end of the UMI."""
+        return self.umi_length < self.design.umi_length
+
+
+def umi_layout(reads: Sequence[tuple[int, bool]], plan: IndexPlan) -> UmiLayout | None:
+    """The UMI that follows the i7 index of the run's UMI kit (``plan.umi``).
+
+    Returns ``None`` without UMI kit, or when the i7 read stops before the UMI.
+    """
+    design = plan.umi
+    index_reads = [cycles for cycles, is_index in reads if is_index]
+    if design is None or not index_reads or index_reads[0] <= design.i7_length:
+        return None
+    return UmiLayout(
+        umi_start=design.i7_length + 1,
+        umi_length=min(design.umi_length, index_reads[0] - design.i7_length),
+        design=design,
+        plain_samples=plan.plain_samples,
+    )
+
+
+def bases_mask(reads: Sequence[tuple[int, bool]], plan: IndexPlan) -> str | None:
+    """bcl2fastq ``--use-bases-mask`` for the run's reads and indices (``plan``).
+
+    Index cycles past the index are ignored (``n``: ``Y50,I8n9,I8,Y50``), except
+    the UMI of a UMI kit, read out of the i7 read (``Y50,I10Y7,I8,Y50``):
+    bcl2fastq then writes the UMI as R2 and read 2 as R3. Indices of other kits
+    in the run may cut the kit's i7 (``I8n2Y7``). ``None`` when every index read
+    cycle is index: bcl2fastq's own mask.
+    """
+    umi = umi_layout(reads, plan)
+    mask: list[str] = []
+    n_index = 0
+    for cycles, is_index in reads:
+        if not is_index:
+            mask.append(f"Y{cycles}")
+            continue
+        n_index += 1
+        if n_index == 1 and umi:
+            kit_i7 = umi.design.i7_length
+            i7 = min(plan.i7_length or kit_i7, kit_i7)
+            segments = [("I", i7), ("n", kit_i7 - i7), ("Y", umi.umi_length)]
+        elif n_index <= 2:
+            length = plan.i7_length if n_index == 1 else plan.i5_length
+            segments = [("I", min(length or cycles, cycles))]
+        else:
+            segments = []
+        segments.append(("n", cycles - sum(n for _, n in segments)))
+        mask.append("".join(f"{kind}{n}" for kind, n in segments if n))
+    default = [f"{'I' if is_index else 'Y'}{cycles}" for cycles, is_index in reads]
+    return None if mask == default else ",".join(mask)
+
+
 # ---------------------------------------------------------------------------
 # Jinja2 environment
 # ---------------------------------------------------------------------------
@@ -222,6 +309,13 @@ class DemuxPipeline:
         dry_run: bool = False,
     ) -> str:
         """Full pipeline. Returns the Slurm job ID (or ``"dry-run"``).
+
+        The read structure comes from the run's ``RunInfo.xml``: indices get one
+        length per index read (cut, or padded with adapter bases) and, when samples
+        use a UMI kit (an indices.txt i7 ending in Ns, e.g. ``TAACTTGGTCNNNNNNNNN``),
+        bcl2fastq reads the UMI out of the i7 read and the job appends it to the
+        R1/R2 read names of those samples (see :func:`umi_layout`). Samples
+        without UMI can share the run.
 
         Parameters
         ----------
@@ -281,7 +375,8 @@ class DemuxPipeline:
         self._stage_bcl(run_info, source)
 
         # ---- lanes -----------------------------------------------------
-        present, lane_count = detect_lanes(Path(settings.working_dir) / "runs" / run_info.run_name)
+        run_dir = Path(settings.working_dir) / "runs" / run_info.run_name
+        present, lane_count = detect_lanes(run_dir)
         if lanes:
             missing = sorted(set(lanes) - set(present))
             if present and missing:
@@ -294,7 +389,17 @@ class DemuxPipeline:
                 present,
                 lane_count,
             )
-            samplesheet_csv = manager.fix(raw_samplesheet, run_info, lanes=present)
+            lanes = tuple(present)
+
+        # ---- index cycles and UMI (read structure from RunInfo.xml) ----
+        reads = read_cycles(run_dir)
+        index_cycles = [cycles for cycles, is_index in reads if is_index]
+        plan = manager.index_plan(raw_samplesheet, index_cycles)
+        umi = self._umi_layout(plan, reads)
+        mask = bases_mask(reads, plan)
+        samplesheet_csv = manager.fix(
+            raw_samplesheet, run_info, lanes=lanes, index_cycles=index_cycles
+        )
         log.info("Using samplesheet: %s", samplesheet_csv)
 
         # ---- render sbatch script --------------------------------------
@@ -308,6 +413,8 @@ class DemuxPipeline:
             split_undetermined_top=split_undetermined_top,
             reads_dir=destination,
             barcode_mismatches=barcode_mismatches,
+            bases_mask=mask,
+            umi=umi,
         )
 
         # ---- submit to Slurm -------------------------------------------
@@ -336,6 +443,39 @@ class DemuxPipeline:
         return job_id
 
     # --------------------------------------------------------------- private
+
+    @staticmethod
+    def _umi_layout(plan: IndexPlan, reads: Sequence[tuple[int, bool]]) -> UmiLayout | None:
+        """UMI layout for the run's UMI kit (``plan.umi``) and read structure, if any."""
+        design = plan.umi
+        if design is None:
+            return None
+        if not reads:
+            log.warning("Indices carry a UMI (%s) but RunInfo.xml has no reads.", design)
+            return None
+        i7_cycles = next((cycles for cycles, is_index in reads if is_index), 0)
+        layout = umi_layout(reads, plan)
+        if layout is None:
+            log.warning(
+                "Indices carry a UMI (%s) but the i7 read stops after %d cycles: no UMI to read.",
+                design,
+                i7_cycles,
+            )
+        elif layout.truncated:
+            log.warning(
+                "The i7 read has %d cycles: %d-nt index + only %d of the %d UMI bases. "
+                "Sequence %d i7 cycles to read the whole UMI.",
+                i7_cycles,
+                design.i7_length,
+                layout.umi_length,
+                design.umi_length,
+                design.i7_length + design.umi_length,
+            )
+        else:
+            log.info("UMI: cycles %d-%d of the i7 read.", layout.umi_start, layout.umi_end)
+        if layout and layout.plain_samples:
+            log.info("Samples without UMI: %s", ", ".join(layout.plain_samples))
+        return layout
 
     def _stage_bcl(self, run_info: RunInfo, source: str) -> None:
         """Unpack the BCL data into ``runs/``.
@@ -401,6 +541,8 @@ class DemuxPipeline:
         split_undetermined_top: int = 0,
         reads_dir: str | None = None,
         barcode_mismatches: str | None = None,
+        bases_mask: str | None = None,
+        umi: UmiLayout | None = None,
     ) -> Path:
         """Render the sbatch Jinja2 template; write and return the script path."""
         settings = self.settings
@@ -419,6 +561,8 @@ class DemuxPipeline:
             "time_limit": time_limit,
             "split_undetermined_top": split_undetermined_top,
             "barcode_mismatches": barcode_mismatches,
+            "bases_mask": bases_mask,
+            "umi": umi,
             "submitted_at": datetime.now(timezone.utc).isoformat(timespec="seconds"),
         }
         rendered = self._jinja.get_template("process_run.sh.j2").render(**ctx)
